@@ -1,0 +1,353 @@
+/// Pure-Blood Microsoft NTFS / MS-XCA LZNT1 Decompressor (zero-allocation `_into` +
+/// allocating convenience wrapper + greedy LZNT1 compressor for testing & round-trips).
+///
+/// Implements the exact NTFS LZNT1 chunk format:
+/// - 2-byte LE chunk header (`0x0000` terminates stream)
+/// - `chunk_size = (header & 0x0FFF) + 1` (`1..=4096`)
+/// - Signature nibble `(header >> 12) & 0x07 == 0x03`
+/// - Compressed flag `(header & 0x8000) != 0`
+/// - Dynamic displacement/length bit split based on `written_in_chunk` (`4..=12` offset bits,
+///   `12..=4` length bits)
+/// - Strict anti-zip-bomb enforcement via `NtfsLimits.max_decompressed_bytes`.
+namespace ntfs_image
+
+/// Maximum decompressed size of a single LZNT1 chunk (4096 bytes).
+pub const LZNT1_CHUNK_SIZE: u64 = 4096u64
+
+/// Required 3-bit LZNT1 chunk header signature (`0x3 << 12 = 0x3000`).
+pub const LZNT1_SIGNATURE_MASK: u16 = 0x7000u16
+pub const LZNT1_SIGNATURE_VAL: u16 = 0x3000u16
+pub const LZNT1_COMPRESSED_FLAG: u16 = 0x8000u16
+
+/// Compute the MS-XCA / NTFS LZNT1 dynamic `(offset_bits, length_bits)` split for a copy token
+/// emitted when `written_in_chunk` bytes (`1..=4096`) have already been written to the current chunk.
+@inline(always)
+pub fn lznt1_split_bits(written_in_chunk: u64) -> (u32, u32) {
+    let disp_bits: u32 = 4u32
+    let thresh: u64 = if written_in_chunk > 0u64 { written_in_chunk - 1u64 } else { 0u64 }
+    while thresh >= 16u64 && disp_bits < 12u32 {
+        disp_bits += 1u32
+        thresh = thresh >> 1u64
+    }
+    (disp_bits, 16u32 - disp_bits)
+}
+
+/// Zero-allocation LZNT1 decompressor writing directly into `dst`, bounded by both `dst.len()`
+/// and `limits.max_decompressed_bytes`. Returns total decompressed bytes written.
+pub fn lznt1_decompress_into(
+    src: [u8],
+    mut dst: [u8],
+    limits: NtfsLimits,
+) -> u64 fails { NtfsError } {
+    let src_len: u64 = src.len()
+    let dst_cap: u64 = dst.len()
+    let max_out: u64 = limits.max_decompressed_bytes
+    let src_pos: u64 = 0u64
+    let out_pos: u64 = 0u64
+
+    while src_pos < src_len {
+        if src_pos + 2u64 > src_len {
+            fail .Lznt1CorruptChunk { offset: src_pos }
+        }
+        let header: u16 = load_u16_le(src, src_pos)
+        src_pos += 2u64
+        if header == 0u16 {
+            break
+        }
+        if (header & LZNT1_SIGNATURE_MASK) != LZNT1_SIGNATURE_VAL {
+            fail .Lznt1InvalidSignature { header }
+        }
+
+        let chunk_payload_len: u64 = (header & 0x0FFFu16).to_u64() + 1u64
+        if src_pos + chunk_payload_len > src_len {
+            fail .Lznt1CorruptChunk { offset: src_pos }
+        }
+        let chunk_end: u64 = src_pos + chunk_payload_len
+        let is_compressed: bool = (header & LZNT1_COMPRESSED_FLAG) != 0u16
+
+        if !is_compressed {
+            let new_out: u64 = checked_add_u64(out_pos, chunk_payload_len)?
+            if new_out > max_out {
+                fail .DecompressedLimitExceeded { limit: max_out }
+            }
+            if new_out > dst_cap {
+                fail .BufferTooSmall { needed: new_out, available: dst_cap }
+            }
+            copy_bytes_into(mut dst, out_pos, src, src_pos, chunk_payload_len)
+            out_pos = new_out
+            src_pos = chunk_end
+            continue
+        }
+
+        // Compressed chunk: decompress tokens into up to 4096 bytes.
+        let chunk_start: u64 = out_pos
+        while src_pos < chunk_end {
+            let flags: u8 = src[src_pos]
+            src_pos += 1u64
+
+            let bit: u32 = 0u32
+            while bit < 8u32 && src_pos < chunk_end {
+                if ((flags.to_u32() >> bit) & 1u32) == 0u32 {
+                    // Literal byte.
+                    let written_in_chunk: u64 = out_pos - chunk_start
+                    if written_in_chunk >= LZNT1_CHUNK_SIZE {
+                        fail .Lznt1CorruptChunk { offset: src_pos }
+                    }
+                    if out_pos + 1u64 > max_out {
+                        fail .DecompressedLimitExceeded { limit: max_out }
+                    }
+                    if out_pos + 1u64 > dst_cap {
+                        fail .BufferTooSmall { needed: out_pos + 1u64, available: dst_cap }
+                    }
+                    dst[out_pos] = src[src_pos]
+                    out_pos += 1u64
+                    src_pos += 1u64
+                } else {
+                    // 2-byte back-reference copy token.
+                    if src_pos + 2u64 > chunk_end {
+                        fail .Lznt1CorruptChunk { offset: src_pos }
+                    }
+                    let token: u16 = load_u16_le(src, src_pos)
+                    src_pos += 2u64
+
+                    let written_in_chunk: u64 = out_pos - chunk_start
+                    if written_in_chunk == 0u64 {
+                        fail .Lznt1InvalidBackref { offset: src_pos - 2u64, dist: 1u64 }
+                    }
+
+                    let (_, len_bits): (u32, u32) = lznt1_split_bits(written_in_chunk)
+                    let len_mask: u16 = (1u16 << len_bits.to_u16()) - 1u16
+                    let copy_len: u64 = (token & len_mask).to_u64() + 3u64
+                    let copy_dist: u64 = (token >> len_bits.to_u16()).to_u64() + 1u64
+
+                    if copy_dist > written_in_chunk {
+                        fail .Lznt1InvalidBackref { offset: src_pos - 2u64, dist: copy_dist }
+                    }
+                    if written_in_chunk + copy_len > LZNT1_CHUNK_SIZE {
+                        fail .Lznt1CorruptChunk { offset: src_pos - 2u64 }
+                    }
+                    let new_out: u64 = checked_add_u64(out_pos, copy_len)?
+                    if new_out > max_out {
+                        fail .DecompressedLimitExceeded { limit: max_out }
+                    }
+                    if new_out > dst_cap {
+                        fail .BufferTooSmall { needed: new_out, available: dst_cap }
+                    }
+
+                    // Byte-by-byte copy handles overlapping RLE matches (copy_dist < copy_len).
+                    let k: u64 = 0u64
+                    while k < copy_len {
+                        dst[out_pos + k] = dst[out_pos + k - copy_dist]
+                        k += 1u64
+                    }
+                    out_pos = new_out
+                }
+                bit += 1u32
+            }
+        }
+    }
+
+    out_pos
+}
+
+/// Allocating LZNT1 decompressor bounded by `limits.max_decompressed_bytes`.
+pub fn lznt1_decompress(src: [u8], limits: NtfsLimits) -> Vec<u8> fails { NtfsError } {
+    let out: Vec<u8> = []
+    let src_len: u64 = src.len()
+    let max_out: u64 = limits.max_decompressed_bytes
+    let src_pos: u64 = 0u64
+
+    while src_pos < src_len {
+        if src_pos + 2u64 > src_len {
+            fail .Lznt1CorruptChunk { offset: src_pos }
+        }
+        let header: u16 = load_u16_le(src, src_pos)
+        src_pos += 2u64
+        if header == 0u16 {
+            break
+        }
+        if (header & LZNT1_SIGNATURE_MASK) != LZNT1_SIGNATURE_VAL {
+            fail .Lznt1InvalidSignature { header }
+        }
+
+        let chunk_payload_len: u64 = (header & 0x0FFFu16).to_u64() + 1u64
+        if src_pos + chunk_payload_len > src_len {
+            fail .Lznt1CorruptChunk { offset: src_pos }
+        }
+        let chunk_end: u64 = src_pos + chunk_payload_len
+        let is_compressed: bool = (header & LZNT1_COMPRESSED_FLAG) != 0u16
+
+        if !is_compressed {
+            let new_out: u64 = checked_add_u64(out.len(), chunk_payload_len)?
+            if new_out > max_out {
+                fail .DecompressedLimitExceeded { limit: max_out }
+            }
+            let i: u64 = 0u64
+            while i < chunk_payload_len {
+                out.push(src[src_pos + i])
+                i += 1u64
+            }
+            src_pos = chunk_end
+            continue
+        }
+
+        let chunk_start: u64 = out.len()
+        while src_pos < chunk_end {
+            let flags: u8 = src[src_pos]
+            src_pos += 1u64
+
+            let bit: u32 = 0u32
+            while bit < 8u32 && src_pos < chunk_end {
+                if ((flags.to_u32() >> bit) & 1u32) == 0u32 {
+                    if out.len() - chunk_start >= LZNT1_CHUNK_SIZE {
+                        fail .Lznt1CorruptChunk { offset: src_pos }
+                    }
+                    if out.len() + 1u64 > max_out {
+                        fail .DecompressedLimitExceeded { limit: max_out }
+                    }
+                    out.push(src[src_pos])
+                    src_pos += 1u64
+                } else {
+                    if src_pos + 2u64 > chunk_end {
+                        fail .Lznt1CorruptChunk { offset: src_pos }
+                    }
+                    let token: u16 = load_u16_le(src, src_pos)
+                    src_pos += 2u64
+
+                    let written_in_chunk: u64 = out.len() - chunk_start
+                    if written_in_chunk == 0u64 {
+                        fail .Lznt1InvalidBackref { offset: src_pos - 2u64, dist: 1u64 }
+                    }
+                    let (_, len_bits): (u32, u32) = lznt1_split_bits(written_in_chunk)
+                    let len_mask: u16 = (1u16 << len_bits.to_u16()) - 1u16
+                    let copy_len: u64 = (token & len_mask).to_u64() + 3u64
+                    let copy_dist: u64 = (token >> len_bits.to_u16()).to_u64() + 1u64
+
+                    if copy_dist > written_in_chunk {
+                        fail .Lznt1InvalidBackref { offset: src_pos - 2u64, dist: copy_dist }
+                    }
+                    if written_in_chunk + copy_len > LZNT1_CHUNK_SIZE {
+                        fail .Lznt1CorruptChunk { offset: src_pos - 2u64 }
+                    }
+                    if out.len() + copy_len > max_out {
+                        fail .DecompressedLimitExceeded { limit: max_out }
+                    }
+                    let k: u64 = 0u64
+                    while k < copy_len {
+                        let b: u8 = out[out.len() - copy_dist]
+                        out.push(b)
+                        k += 1u64
+                    }
+                }
+                bit += 1u32
+            }
+        }
+    }
+
+    out
+}
+
+/// Compress `src` into canonical Microsoft NTFS LZNT1 format (chunks up to 4096 bytes,
+/// automatic raw fallback for incompressible chunks, terminated with `0x0000`).
+pub fn lznt1_compress(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    let n: u64 = src.len()
+
+    while pos < n {
+        let chunk_len: u64 = if n - pos > LZNT1_CHUNK_SIZE { LZNT1_CHUNK_SIZE } else { n - pos }
+        let chunk: [u8] = src[pos..pos + chunk_len]
+        let comp: Vec<u8> = compress_lznt1_chunk(chunk)
+
+        if comp.len() < chunk_len && comp.len() <= LZNT1_CHUNK_SIZE {
+            let hdr: u16 = LZNT1_COMPRESSED_FLAG | LZNT1_SIGNATURE_VAL | (comp.len() - 1u64).to_u16()
+            out.push((hdr & 0xFFu16).to_u8())
+            out.push(((hdr >> 8u16) & 0xFFu16).to_u8())
+            let i: u64 = 0u64
+            while i < comp.len() {
+                out.push(comp[i])
+                i += 1u64
+            }
+        } else {
+            let hdr: u16 = LZNT1_SIGNATURE_VAL | (chunk_len - 1u64).to_u16()
+            out.push((hdr & 0xFFu16).to_u8())
+            out.push(((hdr >> 8u16) & 0xFFu16).to_u8())
+            let i: u64 = 0u64
+            while i < chunk_len {
+                out.push(chunk[i])
+                i += 1u64
+            }
+        }
+        pos += chunk_len
+    }
+
+    // End-of-stream terminator `0x0000`.
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+/// Greedy compressor for a single LZNT1 chunk (`<= 4096` bytes).
+priv fn compress_lznt1_chunk(chunk: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let clen: u64 = chunk.len()
+    let i: u64 = 0u64
+
+    while i < clen {
+        let flag_idx: u64 = out.len()
+        out.push(0u8)
+        let flags: u8 = 0u8
+        let bit: u32 = 0u32
+
+        while bit < 8u32 && i < clen {
+            let best_len: u64 = 0u64
+            let best_dist: u64 = 0u64
+
+            if i > 0u64 && clen - i >= 3u64 {
+                let (disp_bits, len_bits): (u32, u32) = lznt1_split_bits(i)
+                let max_dist: u64 = 1u64 << disp_bits.to_u64()
+                let max_match: u64 = ((1u64 << len_bits.to_u64()) - 1u64) + 3u64
+                let avail: u64 = clen - i
+                let cap_len: u64 = if avail < max_match { avail } else { max_match }
+                let search_dist: u64 = if i < max_dist { i } else { max_dist }
+
+                // Bound scan window for fast deterministic compression.
+                let scan_limit: u64 = if search_dist > 64u64 { 64u64 } else { search_dist }
+                let cur_b: u8 = chunk[i]
+                let d: u64 = 1u64
+                while d <= scan_limit {
+                    if chunk[i - d] == cur_b {
+                        let m: u64 = 1u64
+                        while m < cap_len && chunk[i - d + m] == chunk[i + m] {
+                            m += 1u64
+                        }
+                        if m >= 3u64 && m > best_len {
+                            best_len = m
+                            best_dist = d
+                            if best_len == cap_len {
+                                break
+                            }
+                        }
+                    }
+                    d += 1u64
+                }
+            }
+
+            if best_len >= 3u64 {
+                let (_, len_bits): (u32, u32) = lznt1_split_bits(i)
+                let token: u16 = (((best_dist - 1u64).to_u16()) << len_bits.to_u16())
+                    | ((best_len - 3u64).to_u16())
+                flags = flags | (1u8 << bit.to_u8())
+                out.push((token & 0xFFu16).to_u8())
+                out.push(((token >> 8u16) & 0xFFu16).to_u8())
+                i += best_len
+            } else {
+                out.push(chunk[i])
+                i += 1u64
+            }
+            bit += 1u32
+        }
+        out[flag_idx] = flags
+    }
+    out
+}

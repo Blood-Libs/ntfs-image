@@ -1,0 +1,1459 @@
+/// Canonical in-memory Microsoft NTFS Filesystem Image Writer (`NtfsImageWriter`).
+///
+/// Emits 100% spec-compliant NTFS 3.1 filesystem images readable by both `ntfs_image.NtfsView`
+/// and upstream Rust `ntfs 0.4.0`:
+/// - Valid VBR / BPB Boot Sector (`"NTFS    "` OEM ID, `0x55 0xAA`, signed-byte record sizes)
+/// - `$MFT` (record 0), `$MFTMirr` (record 1), `$Volume` (record 3 with `$VOLUME_NAME` &
+///   `$VOLUME_INFORMATION`), Root Directory `.` (record 5), optional `$UpCase` (record 10),
+///   and user directories & files starting at record 16
+/// - Sorted directory `$INDEX_ROOT` (`"$I30"`) and automatic or forced B-tree `$INDEX_ALLOCATION`
+///   (`"INDX"`) multi-block directories with `$BITMAP`
+/// - Resident `$DATA`, non-resident single-run & fragmented multi-run (including negative LCN
+///   deltas!), sparse `$DATA` with real sparse holes, and LZNT1-compressed `$DATA`
+/// - Valid Update Sequence Array (USA) fixups on every `"FILE"` and `"INDX"` record.
+namespace ntfs_image
+
+/// Default Windows FILETIME used when no explicit timestamp is supplied (2025-01-01T00:00:00Z).
+pub const DEFAULT_NTFS_FILETIME: u64 = 133_801_632_000_000_000u64
+
+/// First user MFT record number (`0..15` are reserved NTFS metadata records).
+priv const FIRST_USER_MFT_RECORD: u64 = 16u64
+
+/// Configuration for `NtfsImageWriter`.
+@derive(Eq, Show)
+pub struct NtfsWriterConfig {
+    /// Physical sector size in bytes (`512`, `1024`, `2048`, or `4096`; default `512`).
+    pub bytes_per_sector: u16
+    /// Sectors per cluster (`1..=128` power of two; default `2` -> `1024`B clusters).
+    pub sectors_per_cluster: u8
+    /// MFT `"FILE"` record size in bytes (`1024` or `4096`; default `1024`).
+    pub file_record_size: u32
+    /// `"INDX"` index allocation block size in bytes (`1024`, `2048`, or `4096`; default `4096`).
+    pub index_block_size: u32
+    /// Volume label stored in `$Volume`'s `$VOLUME_NAME` attribute.
+    pub volume_label: str
+    /// 64-bit NTFS volume serial number.
+    pub volume_serial: u64
+    /// NTFS major version stored in `$VOLUME_INFORMATION` (default `3`).
+    pub major_version: u8
+    /// NTFS minor version stored in `$VOLUME_INFORMATION` (default `1`).
+    pub minor_version: u8
+    /// Volume flags stored in `$VOLUME_INFORMATION` (default `0`).
+    pub volume_flags: u16
+    /// Default Windows FILETIME for metadata records.
+    pub default_timestamp: u64
+    /// Whether to populate the 128 KiB `$UpCase` table at MFT record 10 (default `false`).
+    pub include_upcase: bool
+}
+
+/// Canonical NTFS 3.1 writer defaults (`512`B sectors, `1024`B clusters, `1024`B MFT, `4096`B INDX).
+pub fn NtfsWriterConfig.default_ntfs() -> NtfsWriterConfig {
+    NtfsWriterConfig {
+        bytes_per_sector: 512u16,
+        sectors_per_cluster: 2u8,
+        file_record_size: 1024u32,
+        index_block_size: 4096u32,
+        volume_label: "NTFS_IMAGE",
+        volume_serial: 0x4E54_4653_2026_0217u64,
+        major_version: 3u8,
+        minor_version: 1u8,
+        volume_flags: 0u16,
+        default_timestamp: DEFAULT_NTFS_FILETIME,
+        include_upcase: false,
+    }
+}
+
+/// Controls how `NtfsImageWriter` lays out a file's `$DATA` attribute.
+@derive(Copy, Eq, Show)
+pub enum DataPlacement {
+    /// Automatically choose resident for small files and contiguous non-resident for larger files.
+    Auto
+    /// Force a non-resident contiguous `$DATA` runlist even for small files.
+    NonResident
+    /// Force a fragmented multi-run non-resident `$DATA` runlist (including negative LCN deltas).
+    MultiRun
+}
+
+/// Segment descriptor for `NtfsImageWriter.add_sparse_file`.
+@derive(Eq, Show)
+pub struct NtfsSparseSegment {
+    /// Starting Virtual Cluster Number (0-based cluster offset inside the file).
+    pub vcn: u64
+    /// Payload bytes starting at `vcn * cluster_size` (zero-padded to cluster boundary on disk).
+    pub data: Vec<u8>
+}
+
+/// Internal directory/file node queued inside `NtfsImageWriter`.
+priv struct WriterNode {
+    pub record_num: u64
+    pub parent_record_num: u64
+    pub name: str
+    pub is_dir: bool
+    pub file_attrs: u32
+    pub timestamp: u64
+    pub force_large_index: bool
+    pub force_non_resident: bool
+    pub force_multi_run: bool
+    pub is_sparse: bool
+    pub is_compressed: bool
+    pub logical_size: u64
+    pub data: Vec<u8>
+    pub sparse_segments: Vec<NtfsSparseSegment>
+}
+
+/// Physical data run placement tracked during layout.
+@derive(Copy, Eq, Show)
+priv struct RunSpec {
+    pub lcn: u64
+    pub clusters: u64
+    pub is_sparse: bool
+}
+
+/// Canonical in-memory NTFS image builder.
+pub struct NtfsImageWriter {
+    pub config: NtfsWriterConfig
+    priv cluster_size: u32
+    priv next_record: u64
+    priv nodes: Vec<WriterNode>
+}
+
+/// Create a new `NtfsImageWriter` with validated geometry.
+pub fn NtfsImageWriter.new(config: NtfsWriterConfig) -> NtfsImageWriter fails { NtfsError } {
+    if config.bytes_per_sector < MIN_SECTOR_SIZE
+        || config.bytes_per_sector > MAX_SECTOR_SIZE
+        || (config.bytes_per_sector & (config.bytes_per_sector - 1u16)) != 0u16
+    {
+        fail .InvalidBytesPerSector { value: config.bytes_per_sector }
+    }
+    let spc: u16 = decode_sectors_per_cluster(config.sectors_per_cluster)?
+    let cs_u64: u64 = config.bytes_per_sector.to_u64() * spc.to_u64()
+    if cs_u64 < MIN_CLUSTER_SIZE.to_u64() || cs_u64 > MAX_CLUSTER_SIZE.to_u64() {
+        fail .InvalidClusterSize { value: cs_u64.to_u32() }
+    }
+    if config.file_record_size != 1024u32 && config.file_record_size != 4096u32 {
+        fail .InvalidWriterInput
+    }
+    if config.index_block_size != 1024u32
+        && config.index_block_size != 2048u32
+        && config.index_block_size != 4096u32
+    {
+        fail .InvalidWriterInput
+    }
+    // Keep index_block_size >= cluster_size so VCN * cluster_size matches both NTFS & ntfs 0.4.0.
+    if config.index_block_size.to_u64() < cs_u64
+        || (config.index_block_size.to_u64() % cs_u64) != 0u64
+    {
+        fail .InvalidWriterInput
+    }
+    if config.volume_label.len() > 128u64 {
+        fail .InvalidWriterInput
+    }
+
+    let root_node: WriterNode = WriterNode {
+        record_num: MFT_RECORD_ROOT_DIR,
+        parent_record_num: MFT_RECORD_ROOT_DIR,
+        name: ".",
+        is_dir: true,
+        file_attrs: 0u32,
+        timestamp: config.default_timestamp,
+        force_large_index: false,
+        force_non_resident: false,
+        force_multi_run: false,
+        is_sparse: false,
+        is_compressed: false,
+        logical_size: 0u64,
+        data: [],
+        sparse_segments: [],
+    }
+
+    NtfsImageWriter {
+        config: config.clone(),
+        cluster_size: cs_u64.to_u32(),
+        next_record: FIRST_USER_MFT_RECORD,
+        nodes: [move root_node],
+    }
+}
+
+/// Split an absolute path like `"/dir/sub/file"` into `(parent_dir_record_num, leaf_name)`.
+priv fn NtfsImageWriter.resolve_parent(w: NtfsImageWriter, path: str) -> (u64, str) fails { NtfsError } {
+    let pb: [u8] = path
+    let n: u64 = pb.len()
+    if n == 0u64 {
+        fail .InvalidPath
+    }
+    // Trim trailing slashes (reject bare "/").
+    let end: u64 = n
+    while end > 0u64 && (pb[end - 1u64] == 0x2Fu8 || pb[end - 1u64] == 0x5Cu8) {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        fail .InvalidPath
+    }
+
+    // Walk segments from root (record 5) up to the second-to-last segment.
+    let cur_dir: u64 = MFT_RECORD_ROOT_DIR
+    let pos: u64 = 0u64
+    while pos < end {
+        while pos < end && (pb[pos] == 0x2Fu8 || pb[pos] == 0x5Cu8) {
+            pos += 1u64
+        }
+        let seg_start: u64 = pos
+        while pos < end && pb[pos] != 0x2Fu8 && pb[pos] != 0x5Cu8 {
+            pos += 1u64
+        }
+        let seg: [u8] = pb[seg_start..pos]
+        if seg.len() == 0u64 || seg.len() > 255u64 {
+            fail .InvalidPath
+        }
+        let seg_str: str = std.text.from_utf8_slice(seg) catch {
+            std.Malformed { .. } => fail .InvalidPath,
+        }
+        if pos >= end {
+            // Leaf component: check no duplicate sibling in `cur_dir`.
+            let i: u64 = 0u64
+            while i < w.nodes.len() {
+                let nd: view WriterNode = w.nodes.get_view(i) ?? { fail .InvalidWriterInput }
+                if nd.record_num != MFT_RECORD_ROOT_DIR
+                    && nd.parent_record_num == cur_dir
+                    && cmp_utf8_ntfs_upcase(nd.name, seg) == .Equal
+                {
+                    fail .InvalidWriterInput
+                }
+                i += 1u64
+            }
+            return (cur_dir, seg_str)
+        }
+
+        // Intermediate segment: must match an existing directory under `cur_dir`.
+        let found: bool = false
+        let next_dir: u64 = 0u64
+        let i: u64 = 0u64
+        while i < w.nodes.len() {
+            let nd: view WriterNode = w.nodes.get_view(i) ?? { fail .InvalidWriterInput }
+            if nd.record_num != MFT_RECORD_ROOT_DIR
+                && nd.parent_record_num == cur_dir
+                && nd.is_dir
+                && cmp_utf8_ntfs_upcase(nd.name, seg) == .Equal
+            {
+                found = true
+                next_dir = nd.record_num
+                break
+            }
+            i += 1u64
+        }
+        if !found {
+            fail .NotFound
+        }
+        cur_dir = next_dir
+    }
+    fail .InvalidPath
+}
+
+/// Add a directory at `path` (e.g., `"/docs"` or `"/docs/2026"`). Returns its MFT record number.
+pub fn NtfsImageWriter.add_dir(mut w: NtfsImageWriter, path: str) -> u64 fails { NtfsError } {
+    w.add_dir_with_options(path, 0u32, false, w.config.default_timestamp)?
+}
+
+/// Add a directory with explicit attributes, `force_large_index` (`$INDEX_ALLOCATION` `"INDX"`),
+/// and Windows FILETIME timestamp.
+pub fn NtfsImageWriter.add_dir_with_options(
+    mut w: NtfsImageWriter,
+    path: str,
+    file_attrs: u32,
+    force_large_index: bool,
+    timestamp: u64,
+) -> u64 fails { NtfsError } {
+    let (parent_rec, name): (u64, str) = w.resolve_parent(path)?
+    let rec_num: u64 = w.next_record
+    w.next_record += 1u64
+    w.nodes.push(WriterNode {
+        record_num: rec_num,
+        parent_record_num: parent_rec,
+        name,
+        is_dir: true,
+        file_attrs,
+        timestamp,
+        force_large_index,
+        force_non_resident: false,
+        force_multi_run: false,
+        is_sparse: false,
+        is_compressed: false,
+        logical_size: 0u64,
+        data: [],
+        sparse_segments: [],
+    })
+    rec_num
+}
+
+priv fn copy_slice_to_vec(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Add a regular file at `path` (automatically resident when small, non-resident when larger).
+pub fn NtfsImageWriter.add_file(
+    mut w: NtfsImageWriter,
+    path: str,
+    data: [u8],
+) -> u64 fails { NtfsError } {
+    w.add_file_with_options(path, data, FILE_ATTR_ARCHIVE, .Auto, w.config.default_timestamp)?
+}
+
+/// Add a regular file with explicit file attributes, `DataPlacement` (`Auto` / `NonResident` /
+/// `MultiRun` with negative LCN deltas), and timestamp.
+pub fn NtfsImageWriter.add_file_with_options(
+    mut w: NtfsImageWriter,
+    path: str,
+    data: [u8],
+    file_attrs: u32,
+    placement: DataPlacement,
+    timestamp: u64,
+) -> u64 fails { NtfsError } {
+    let (parent_rec, name): (u64, str) = w.resolve_parent(path)?
+    let rec_num: u64 = w.next_record
+    w.next_record += 1u64
+    let data_vec: Vec<u8> = copy_slice_to_vec(data)
+    let logical_size: u64 = data_vec.len()
+    let force_non_resident: bool = placement == .NonResident || placement == .MultiRun
+    let force_multi_run: bool = placement == .MultiRun
+    w.nodes.push(WriterNode {
+        record_num: rec_num,
+        parent_record_num: parent_rec,
+        name,
+        is_dir: false,
+        file_attrs,
+        timestamp,
+        force_large_index: false,
+        force_non_resident,
+        force_multi_run,
+        is_sparse: false,
+        is_compressed: false,
+        logical_size,
+        data: move data_vec,
+        sparse_segments: [],
+    })
+    rec_num
+}
+
+/// Add a sparse non-resident file with real NTFS sparse data runs (`off_bytes == 0`) between
+/// populated `segments` (which must be sorted by ascending non-overlapping `vcn`).
+pub fn NtfsImageWriter.add_sparse_file(
+    mut w: NtfsImageWriter,
+    path: str,
+    logical_size: u64,
+    move segments: Vec<NtfsSparseSegment>,
+    file_attrs: u32,
+    timestamp: u64,
+) -> u64 fails { NtfsError } {
+    let (parent_rec, name): (u64, str) = w.resolve_parent(path)?
+    let rec_num: u64 = w.next_record
+    w.next_record += 1u64
+    w.nodes.push(WriterNode {
+        record_num: rec_num,
+        parent_record_num: parent_rec,
+        name,
+        is_dir: false,
+        file_attrs: file_attrs | FILE_ATTR_SPARSE_FILE,
+        timestamp,
+        force_large_index: false,
+        force_non_resident: true,
+        force_multi_run: false,
+        is_sparse: true,
+        is_compressed: false,
+        logical_size,
+        data: [],
+        sparse_segments: move segments,
+    })
+    rec_num
+}
+
+/// Add an NTFS LZNT1-compressed non-resident file (compression unit = 16 clusters).
+pub fn NtfsImageWriter.add_compressed_file(
+    mut w: NtfsImageWriter,
+    path: str,
+    data: [u8],
+    file_attrs: u32,
+    timestamp: u64,
+) -> u64 fails { NtfsError } {
+    let (parent_rec, name): (u64, str) = w.resolve_parent(path)?
+    let rec_num: u64 = w.next_record
+    w.next_record += 1u64
+    let data_vec: Vec<u8> = copy_slice_to_vec(data)
+    let logical_size: u64 = data_vec.len()
+    w.nodes.push(WriterNode {
+        record_num: rec_num,
+        parent_record_num: parent_rec,
+        name,
+        is_dir: false,
+        file_attrs: file_attrs | FILE_ATTR_COMPRESSED,
+        timestamp,
+        force_large_index: false,
+        force_non_resident: true,
+        force_multi_run: false,
+        is_sparse: false,
+        is_compressed: true,
+        logical_size,
+        data: move data_vec,
+        sparse_segments: [],
+    })
+    rec_num
+}
+
+// ---------------------------------------------------------------------------
+// Low-Level NTFS Record & Attribute Serializers
+// ---------------------------------------------------------------------------
+
+priv fn append_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn append_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn append_u64_le(mut out: Vec<u8>, v: u64) {
+    append_u32_le(mut out, (v & 0xFFFF_FFFFu64).to_u32())
+    append_u32_le(mut out, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn append_zeros(mut out: Vec<u8>, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push(0u8)
+        i += 1u64
+    }
+}
+
+priv fn append_slice(mut out: Vec<u8>, s: [u8]) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s[i])
+        i += 1u64
+    }
+}
+
+/// Build a complete 8-byte-aligned resident NTFS attribute record.
+priv fn build_resident_attr(
+    attr_type: u32,
+    attr_id: u16,
+    name_utf16: [u8],
+    indexed_flag: u8,
+    value: [u8],
+) -> Vec<u8> {
+    let name_chars: u8 = (name_utf16.len() / 2u64).to_u8()
+    let name_off: u16 = if name_chars > 0u8 { 24u16 } else { 0u16 }
+    let val_off_raw: u64 = 24u64 + name_utf16.len()
+    let val_off: u64 = if (val_off_raw & 7u64) == 0u64 {
+        val_off_raw
+    } else {
+        val_off_raw + (8u64 - (val_off_raw & 7u64))
+    }
+    let total_raw: u64 = val_off + value.len()
+    let total_len: u64 = if (total_raw & 7u64) == 0u64 {
+        total_raw
+    } else {
+        total_raw + (8u64 - (total_raw & 7u64))
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(total_len)
+    append_u32_le(mut out, attr_type)
+    append_u32_le(mut out, total_len.to_u32())
+    out.push(0u8) // resident
+    out.push(name_chars)
+    append_u16_le(mut out, name_off)
+    append_u16_le(mut out, 0u16) // flags
+    append_u16_le(mut out, attr_id)
+    append_u32_le(mut out, value.len().to_u32())
+    append_u16_le(mut out, val_off.to_u16())
+    out.push(indexed_flag)
+    out.push(0u8) // reserved
+
+    if name_utf16.len() > 0u64 {
+        append_slice(mut out, name_utf16)
+    }
+    if out.len() < val_off {
+        append_zeros(mut out, val_off - out.len())
+    }
+    append_slice(mut out, value)
+    if out.len() < total_len {
+        append_zeros(mut out, total_len - out.len())
+    }
+    out
+}
+
+/// Encode a `Vec<RunSpec>` into an NTFS runlist with trailing `0x00` terminator.
+@overflow(wrap)
+priv fn encode_runlist(runs: [RunSpec]) -> Vec<u8> fails { NtfsError } {
+    let out: Vec<u8> = []
+    let prev_lcn: u64 = 0u64
+    let i: u64 = 0u64
+    while i < runs.len() {
+        let r: RunSpec = runs[i]
+        if r.is_sparse {
+            encode_data_run(mut out, r.clusters, 0i64, true)?
+        } else {
+            let delta: i64 = (r.lcn - prev_lcn).to_i64()
+            encode_data_run(mut out, r.clusters, delta, false)?
+            prev_lcn = r.lcn
+        }
+        i += 1u64
+    }
+    out.push(0u8)
+    out
+}
+
+/// Build a complete 8-byte-aligned non-resident NTFS attribute record.
+priv fn build_non_resident_attr(
+    attr_type: u32,
+    attr_id: u16,
+    flags: u16,
+    name_utf16: [u8],
+    highest_vcn: i64,
+    compression_unit: u8,
+    allocated_size: u64,
+    data_size: u64,
+    initialized_size: u64,
+    runlist: [u8],
+) -> Vec<u8> {
+    let name_chars: u8 = (name_utf16.len() / 2u64).to_u8()
+    let has_comp_size: bool = compression_unit > 0u8
+    let base_hdr: u64 = if has_comp_size { 72u64 } else { 64u64 }
+    let name_off: u16 = if name_chars > 0u8 { base_hdr.to_u16() } else { 0u16 }
+    let runs_off: u64 = base_hdr + name_utf16.len()
+    let total_raw: u64 = runs_off + runlist.len()
+    let total_len: u64 = if (total_raw & 7u64) == 0u64 {
+        total_raw
+    } else {
+        total_raw + (8u64 - (total_raw & 7u64))
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(total_len)
+    append_u32_le(mut out, attr_type)
+    append_u32_le(mut out, total_len.to_u32())
+    out.push(1u8) // non-resident
+    out.push(name_chars)
+    append_u16_le(mut out, name_off)
+    append_u16_le(mut out, flags)
+    append_u16_le(mut out, attr_id)
+    append_u64_le(mut out, 0u64) // lowest_vcn = 0
+    append_u64_le(mut out, highest_vcn.to_u64())
+    append_u16_le(mut out, runs_off.to_u16())
+    out.push(compression_unit)
+    append_zeros(mut out, 5u64)
+    append_u64_le(mut out, allocated_size)
+    append_u64_le(mut out, data_size)
+    append_u64_le(mut out, initialized_size)
+    if has_comp_size {
+        append_u64_le(mut out, allocated_size)
+    }
+    if name_utf16.len() > 0u64 {
+        append_slice(mut out, name_utf16)
+    }
+    append_slice(mut out, runlist)
+    if out.len() < total_len {
+        append_zeros(mut out, total_len - out.len())
+    }
+    out
+}
+
+/// Build a 72-byte NTFS 3.1 `$STANDARD_INFORMATION` payload.
+priv fn build_std_info_payload(timestamp: u64, file_attrs: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(72u64)
+    append_u64_le(mut out, timestamp) // created
+    append_u64_le(mut out, timestamp) // modified
+    append_u64_le(mut out, timestamp) // mft_modified
+    append_u64_le(mut out, timestamp) // accessed
+    append_u32_le(mut out, file_attrs)
+    append_zeros(mut out, 36u64) // max_versions..usn
+    out
+}
+
+/// Build a `$FILE_NAME` payload (`66 + name_utf16.len()` bytes).
+priv fn build_file_name_payload(
+    parent_ref: FileRecordRef,
+    timestamp: u64,
+    allocated_size: u64,
+    data_size: u64,
+    file_attrs: u32,
+    ns: FileNamespace,
+    name_utf16: [u8],
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(66u64 + name_utf16.len())
+    append_u64_le(mut out, parent_ref.to_u64())
+    append_u64_le(mut out, timestamp)
+    append_u64_le(mut out, timestamp)
+    append_u64_le(mut out, timestamp)
+    append_u64_le(mut out, timestamp)
+    append_u64_le(mut out, allocated_size)
+    append_u64_le(mut out, data_size)
+    append_u32_le(mut out, file_attrs)
+    append_u32_le(mut out, 0u32) // reparse_tag
+    out.push((name_utf16.len() / 2u64).to_u8())
+    out.push(FileNamespace.to_u8(ns))
+    append_slice(mut out, name_utf16)
+    out
+}
+
+/// Build a single directory Index Entry (optionally carrying `HAS_SUBNODE` and `subnode_vcn`).
+priv fn build_index_entry(
+    file_ref: FileRecordRef,
+    fn_payload: [u8],
+    has_subnode: bool,
+    subnode_vcn: i64,
+) -> Vec<u8> {
+    let base_raw: u64 = 16u64 + fn_payload.len()
+    let base_aligned: u64 = if (base_raw & 7u64) == 0u64 {
+        base_raw
+    } else {
+        base_raw + (8u64 - (base_raw & 7u64))
+    }
+    let entry_len: u64 = if has_subnode { base_aligned + 8u64 } else { base_aligned }
+    let out: Vec<u8> = Vec.with_capacity<u8>(entry_len)
+    append_u64_le(mut out, file_ref.to_u64())
+    append_u16_le(mut out, entry_len.to_u16())
+    append_u16_le(mut out, fn_payload.len().to_u16())
+    out.push(if has_subnode { INDEX_ENTRY_HAS_SUBNODE } else { 0u8 })
+    append_zeros(mut out, 3u64)
+    append_slice(mut out, fn_payload)
+    if out.len() < base_aligned {
+        append_zeros(mut out, base_aligned - out.len())
+    }
+    if has_subnode {
+        append_u64_le(mut out, subnode_vcn.to_u64())
+    }
+    out
+}
+
+/// Build a `LAST_ENTRY` sentinel Index Entry (`16` bytes without subnode, `24` bytes with subnode).
+priv fn build_last_index_entry(has_subnode: bool, subnode_vcn: i64) -> Vec<u8> {
+    let entry_len: u16 = if has_subnode { 24u16 } else { 16u16 }
+    let flags: u8 = if has_subnode {
+        INDEX_ENTRY_LAST_ENTRY | INDEX_ENTRY_HAS_SUBNODE
+    } else {
+        INDEX_ENTRY_LAST_ENTRY
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(entry_len.to_u64())
+    append_u64_le(mut out, 0u64)
+    append_u16_le(mut out, entry_len)
+    append_u16_le(mut out, 0u16)
+    out.push(flags)
+    append_zeros(mut out, 3u64)
+    if has_subnode {
+        append_u64_le(mut out, subnode_vcn.to_u64())
+    }
+    out
+}
+
+/// Serialize a complete `"FILE"` MFT record with USA fixups into `dst[0..file_record_size]`.
+priv fn write_mft_record(
+    mut dst: [u8],
+    record_num: u64,
+    sequence_num: u16,
+    flags: u16,
+    attrs: [Vec<u8>],
+    file_record_size: u32,
+) -> () fails { NtfsError } {
+    let rec_len: u64 = file_record_size.to_u64()
+    fill_bytes_zero(mut dst, 0u64, rec_len)
+
+    // "FILE" signature.
+    dst[0u64] = 0x46u8
+    dst[1u64] = 0x49u8
+    dst[2u64] = 0x4Cu8
+    dst[3u64] = 0x45u8
+
+    let usa_offset: u16 = 48u16
+    let usa_count: u16 = (1u64 + (rec_len / USA_SECTOR_SIZE)).to_u16()
+    let first_attr_off: u64 = align_up_8(usa_offset.to_u64() + (usa_count.to_u64() * 2u64))?
+
+    store_u16_le(mut dst, 16u64, sequence_num)
+    store_u16_le(mut dst, 18u64, 1u16) // hard_link_count
+    store_u16_le(mut dst, 20u64, first_attr_off.to_u16())
+    store_u16_le(mut dst, 22u64, flags)
+    store_u32_le(mut dst, 28u64, file_record_size) // allocated_size
+    store_u64_le(mut dst, 32u64, 0u64) // base_file_record
+    store_u16_le(mut dst, 40u64, attrs.len().to_u16()) // next_attr_id
+    store_u32_le(mut dst, 44u64, record_num.to_u32()) // NTFS 3.1 record number
+
+    let pos: u64 = first_attr_off
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let alen: u64 = attrs[i].len()
+        if pos + alen + 8u64 > rec_len {
+            fail .InvalidWriterInput
+        }
+        copy_bytes_into(mut dst, pos, attrs[i].view_of(), 0u64, alen)
+        pos += alen
+        i += 1u64
+    }
+
+    // 0xFFFFFFFF end-of-attributes marker + 8-byte alignment.
+    store_u32_le(mut dst, pos, ATTR_END_MARKER)
+    let used_size: u64 = align_up_8(pos + 4u64)?
+    if used_size > rec_len {
+        fail .InvalidWriterInput
+    }
+    store_u32_le(mut dst, 24u64, used_size.to_u32())
+
+    let usn: u16 = ((record_num & 0x7FFFu64).to_u16() + 1u16) | 1u16
+    let _ = encode_usa_fixups(mut dst, rec_len, usa_offset, usn)?
+}
+
+/// Serialize a complete `"INDX"` Index Allocation Block with USA fixups.
+priv fn build_indx_block(
+    vcn: i64,
+    entries_bytes: [u8],
+    index_block_size: u32,
+    has_subnodes: bool,
+) -> Vec<u8> fails { NtfsError } {
+    let blen: u64 = index_block_size.to_u64()
+    let blk: std.bytes.Bytes = std.bytes.Bytes.zeroed(blen)
+    let out: Vec<u8> = std.bytes.Bytes.into_vec(move blk)
+    let s: [u8] = out.items.slice_mut(0u64, blen)
+
+    // "INDX" signature.
+    s[0u64] = 0x49u8
+    s[1u64] = 0x4Eu8
+    s[2u64] = 0x44u8
+    s[3u64] = 0x58u8
+
+    let usa_offset: u16 = 40u16
+    let usa_count: u16 = (1u64 + (blen / USA_SECTOR_SIZE)).to_u16()
+    let entries_abs: u64 = align_up_8(usa_offset.to_u64() + (usa_count.to_u64() * 2u64))?
+    let entries_rel: u64 = entries_abs - INDEX_BLOCK_HEADER_SIZE
+    let index_size: u64 = entries_rel + entries_bytes.len()
+    let alloc_size: u64 = blen - INDEX_BLOCK_HEADER_SIZE
+    if index_size > alloc_size {
+        fail .InvalidWriterInput
+    }
+
+    store_u64_le(mut s, 8u64, 0u64) // lsn
+    store_u64_le(mut s, 16u64, vcn.to_u64())
+    store_u32_le(mut s, 24u64, entries_rel.to_u32())
+    store_u32_le(mut s, 28u64, index_size.to_u32())
+    store_u32_le(mut s, 32u64, alloc_size.to_u32())
+    s[36u64] = if has_subnodes { INDEX_NODE_HAS_SUBNODES } else { 0u8 }
+
+    copy_bytes_into(mut s, entries_abs, entries_bytes, 0u64, entries_bytes.len())
+
+    let usn: u16 = (((vcn.to_u64() + 17u64) & 0x7FFFu64).to_u16()) | 1u16
+    let _ = encode_usa_fixups(mut s, blen, usa_offset, usn)?
+    out
+}
+
+/// Build an `$INDEX_ROOT` resident attribute payload (`16`B root header + `16`B node header + entries).
+priv fn build_index_root_payload(
+    index_block_size: u32,
+    clusters_per_index_block: i8,
+    is_large: bool,
+    entries_bytes: [u8],
+) -> Vec<u8> {
+    let index_size: u32 = (16u64 + entries_bytes.len()).to_u32()
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64 + entries_bytes.len())
+    append_u32_le(mut out, ATTR_FILE_NAME) // indexed attribute type = $FILE_NAME
+    append_u32_le(mut out, 1u32) // COLLATION_FILENAME
+    append_u32_le(mut out, index_block_size)
+    out.push(clusters_per_index_block.to_u8())
+    append_zeros(mut out, 3u64)
+
+    // IndexNodeHeader (offsets relative to byte 16).
+    append_u32_le(mut out, 16u32) // entries_offset
+    append_u32_le(mut out, index_size)
+    append_u32_le(mut out, index_size) // allocated_size
+    out.push(if is_large { INDEX_NODE_HAS_SUBNODES } else { 0u8 })
+    append_zeros(mut out, 3u64)
+    append_slice(mut out, entries_bytes)
+    out
+}
+
+/// Build the 128 KiB standard BMP `$UpCase` table (ASCII + Latin-1 Supplement uppercased).
+priv fn build_upcase_table_bytes() -> Vec<u8> {
+    let total: u64 = 65536u64 * 2u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
+    let out: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    let s: [u8] = out.items.slice_mut(0u64, total)
+    let cp: u32 = 0u32
+    while cp < 65536u32 {
+        let up: u16 = upcase_u16(cp.to_u16())
+        store_u16_le(mut s, cp.to_u64() * 2u64, up)
+        cp += 1u32
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Image Layout & Build
+// ---------------------------------------------------------------------------
+
+/// Materialize a complete, spec-compliant NTFS image in memory.
+pub fn NtfsImageWriter.build(w: NtfsImageWriter) -> Vec<u8> fails { NtfsError } {
+    let cs: u64 = w.cluster_size.to_u64()
+    let rec_size: u64 = w.config.file_record_size.to_u64()
+    let idx_size: u64 = w.config.index_block_size.to_u64()
+    let clusters_per_idx: u64 = idx_size / cs
+    let clusters_per_idx_i8: i8 = clusters_per_idx.to_u8().to_i8()
+
+    let num_mft_records: u64 = w.next_record
+    let mft_bytes: u64 = num_mft_records * rec_size
+    let mft_clusters: u64 = div_ceil_u64(mft_bytes, cs)?
+    let mft_lcn: u64 = 1u64
+
+    // Reserve cluster 0 (Boot), clusters 1..1+mft_clusters ($MFT), then $MFTMirr (4 records).
+    let mirr_bytes: u64 = 4u64 * rec_size
+    let mirr_clusters: u64 = div_ceil_u64(mirr_bytes, cs)?
+    let mft_mirror_lcn: u64 = mft_lcn + mft_clusters
+
+    // Cluster allocator tracks pending cluster payloads starting after $MFTMirr.
+    let next_lcn: u64 = mft_mirror_lcn + mirr_clusters
+    let cluster_writes_lcn: Vec<u64> = []
+    let cluster_writes_data: Vec<Vec<u8>> = []
+
+    // Optional $UpCase (record 10): 128 KiB.
+    let upcase_lcn: u64 = 0u64
+    let upcase_clusters: u64 = 0u64
+    if w.config.include_upcase {
+        let up_bytes: Vec<u8> = build_upcase_table_bytes()
+        upcase_clusters = div_ceil_u64(up_bytes.len(), cs)?
+        upcase_lcn = next_lcn
+        cluster_writes_lcn.push(upcase_lcn)
+        cluster_writes_data.push(move up_bytes)
+        next_lcn += upcase_clusters
+    }
+
+    // Per-node computed layout metadata (indexed parallel to `w.nodes`).
+    let node_count: u64 = w.nodes.len()
+    let node_is_resident: Vec<bool> = Vec.with_capacity<bool>(node_count)
+    let node_alloc_size: Vec<u64> = Vec.with_capacity<u64>(node_count)
+    let node_runs: Vec<Vec<RunSpec>> = Vec.with_capacity<Vec<RunSpec>>(node_count)
+    let node_highest_vcn: Vec<i64> = Vec.with_capacity<i64>(node_count)
+    let node_data_flags: Vec<u16> = Vec.with_capacity<u16>(node_count)
+    let node_comp_unit: Vec<u8> = Vec.with_capacity<u8>(node_count)
+
+    // Maximum payload that comfortably fits as a resident $DATA attribute in an MFT record.
+    let max_resident: u64 = if rec_size >= 4096u64 { 2048u64 } else { 320u64 }
+
+    // Pass 1: Allocate data clusters for every file node.
+    let ni: u64 = 0u64
+    while ni < node_count {
+        let nd: view WriterNode = w.nodes.get_view(ni) ?? { fail .InvalidWriterInput }
+        if nd.is_dir {
+            node_is_resident.push(true)
+            node_alloc_size.push(0u64)
+            node_runs.push([])
+            node_highest_vcn.push(0i64)
+            node_data_flags.push(0u16)
+            node_comp_unit.push(0u8)
+            ni += 1u64
+            continue
+        }
+
+        if nd.is_sparse {
+            let runs: Vec<RunSpec> = []
+            let total_clusters: u64 = div_ceil_u64(nd.logical_size, cs)?
+            let cur_vcn: u64 = 0u64
+            let si: u64 = 0u64
+            while si < nd.sparse_segments.len() {
+                let seg: view NtfsSparseSegment = nd.sparse_segments.get_view(si) ?? { fail .InvalidWriterInput }
+                if seg.vcn < cur_vcn {
+                    fail .InvalidWriterInput
+                }
+                if seg.vcn > cur_vcn {
+                    runs.push(RunSpec { lcn: 0u64, clusters: seg.vcn - cur_vcn, is_sparse: true })
+                    cur_vcn = seg.vcn
+                }
+                let seg_clusters: u64 = div_ceil_u64(seg.data.len(), cs)?
+                if seg_clusters > 0u64 {
+                    let lcn: u64 = next_lcn
+                    next_lcn += seg_clusters
+                    cluster_writes_lcn.push(lcn)
+                    cluster_writes_data.push(copy_slice_to_vec(seg.data.view_of()))
+                    runs.push(RunSpec { lcn, clusters: seg_clusters, is_sparse: false })
+                    cur_vcn += seg_clusters
+                }
+                si += 1u64
+            }
+            if cur_vcn < total_clusters {
+                runs.push(RunSpec { lcn: 0u64, clusters: total_clusters - cur_vcn, is_sparse: true })
+                cur_vcn = total_clusters
+            }
+            let hvcn: i64 = if cur_vcn == 0u64 { -1i64 } else { (cur_vcn - 1u64).to_i64() }
+            node_is_resident.push(false)
+            node_alloc_size.push(cur_vcn * cs)
+            node_runs.push(move runs)
+            node_highest_vcn.push(hvcn)
+            node_data_flags.push(ATTR_FLAG_SPARSE)
+            node_comp_unit.push(0u8)
+            ni += 1u64
+            continue
+        }
+
+        if nd.is_compressed {
+            let cu_clusters: u64 = 16u64
+            let cu_bytes: u64 = cu_clusters * cs
+            let runs: Vec<RunSpec> = []
+            let total_vcn: u64 = 0u64
+            let pos: u64 = 0u64
+            let total_len: u64 = nd.data.len()
+            if total_len == 0u64 {
+                node_is_resident.push(false)
+                node_alloc_size.push(0u64)
+                node_runs.push([])
+                node_highest_vcn.push(-1i64)
+                node_data_flags.push(ATTR_FLAG_COMPRESSED)
+                node_comp_unit.push(4u8)
+                ni += 1u64
+                continue
+            }
+            while pos < total_len {
+                let ulen: u64 = if total_len - pos > cu_bytes { cu_bytes } else { total_len - pos }
+                let unit_slice: [u8] = nd.data.view_of()[pos..pos + ulen]
+                let comp: Vec<u8> = lznt1_compress(unit_slice)
+                let comp_clusters: u64 = div_ceil_u64(comp.len(), cs)?
+                if comp_clusters < cu_clusters {
+                    let lcn: u64 = next_lcn
+                    next_lcn += comp_clusters
+                    cluster_writes_lcn.push(lcn)
+                    cluster_writes_data.push(move comp)
+                    runs.push(RunSpec { lcn, clusters: comp_clusters, is_sparse: false })
+                    let pad_sparse: u64 = cu_clusters - comp_clusters
+                    runs.push(RunSpec { lcn: 0u64, clusters: pad_sparse, is_sparse: true })
+                    total_vcn += cu_clusters
+                } else {
+                    let raw_clusters: u64 = div_ceil_u64(ulen, cs)?
+                    let lcn: u64 = next_lcn
+                    next_lcn += raw_clusters
+                    cluster_writes_lcn.push(lcn)
+                    cluster_writes_data.push(copy_slice_to_vec(unit_slice))
+                    runs.push(RunSpec { lcn, clusters: raw_clusters, is_sparse: false })
+                    total_vcn += raw_clusters
+                }
+                pos += ulen
+            }
+            node_is_resident.push(false)
+            node_alloc_size.push(total_vcn * cs)
+            node_runs.push(move runs)
+            node_highest_vcn.push((total_vcn - 1u64).to_i64())
+            node_data_flags.push(ATTR_FLAG_COMPRESSED)
+            node_comp_unit.push(4u8)
+            ni += 1u64
+            continue
+        }
+
+        // Regular uncompressed file: resident or non-resident.
+        if !nd.force_non_resident && nd.logical_size <= max_resident {
+            node_is_resident.push(true)
+            node_alloc_size.push(nd.logical_size)
+            node_runs.push([])
+            node_highest_vcn.push(0i64)
+            node_data_flags.push(0u16)
+            node_comp_unit.push(0u8)
+        } else {
+            let total_clusters: u64 = div_ceil_u64(nd.logical_size, cs)?
+            let runs: Vec<RunSpec> = []
+            if total_clusters == 0u64 {
+                node_is_resident.push(false)
+                node_alloc_size.push(0u64)
+                node_runs.push([])
+                node_highest_vcn.push(-1i64)
+                node_data_flags.push(0u16)
+                node_comp_unit.push(0u8)
+            } else if nd.force_multi_run && total_clusters >= 2u64 {
+                // Split into 2 or 3 runs placed out-of-order so negative LCN deltas are exercised!
+                let c1: u64 = total_clusters / 2u64
+                let c2: u64 = total_clusters - c1
+                // Place run 2 at `lcn_early` and run 1 at `lcn_late` => run 2 has a NEGATIVE LCN delta!
+                let lcn_early: u64 = next_lcn
+                let lcn_late: u64 = next_lcn + c2 + 1u64 // +1 gap cluster so runs are non-adjacent
+                next_lcn = lcn_late + c1
+
+                let split_byte: u64 = c1 * cs
+                let p1_end: u64 = if split_byte < nd.data.len() { split_byte } else { nd.data.len() }
+                let part1: Vec<u8> = copy_slice_to_vec(nd.data.view_of()[0u64..p1_end])
+                let part2: Vec<u8> = if p1_end < nd.data.len() {
+                    copy_slice_to_vec(nd.data.view_of()[p1_end..nd.data.len()])
+                } else {
+                    []
+                }
+
+                cluster_writes_lcn.push(lcn_late)
+                cluster_writes_data.push(move part1)
+                cluster_writes_lcn.push(lcn_early)
+                cluster_writes_data.push(move part2)
+
+                runs.push(RunSpec { lcn: lcn_late, clusters: c1, is_sparse: false })
+                runs.push(RunSpec { lcn: lcn_early, clusters: c2, is_sparse: false })
+
+                node_is_resident.push(false)
+                node_alloc_size.push(total_clusters * cs)
+                node_runs.push(move runs)
+                node_highest_vcn.push((total_clusters - 1u64).to_i64())
+                node_data_flags.push(0u16)
+                node_comp_unit.push(0u8)
+            } else {
+                let lcn: u64 = next_lcn
+                next_lcn += total_clusters
+                cluster_writes_lcn.push(lcn)
+                cluster_writes_data.push(copy_slice_to_vec(nd.data.view_of()))
+                runs.push(RunSpec { lcn, clusters: total_clusters, is_sparse: false })
+
+                node_is_resident.push(false)
+                node_alloc_size.push(total_clusters * cs)
+                node_runs.push(move runs)
+                node_highest_vcn.push((total_clusters - 1u64).to_i64())
+                node_data_flags.push(0u16)
+                node_comp_unit.push(0u8)
+            }
+        }
+        ni += 1u64
+    }
+
+    // Pass 2: Build directory indexes ($INDEX_ROOT + optional $INDEX_ALLOCATION "INDX" blocks).
+    let dir_root_payloads: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(node_count)
+    let dir_is_large: Vec<bool> = Vec.with_capacity<bool>(node_count)
+    let dir_alloc_runs: Vec<Vec<RunSpec>> = Vec.with_capacity<Vec<RunSpec>>(node_count)
+    let dir_alloc_bytes: Vec<u64> = Vec.with_capacity<u64>(node_count)
+    let dir_alloc_blocks: Vec<u64> = Vec.with_capacity<u64>(node_count)
+
+    let i30_u16: Vec<u8> = utf8_to_utf16le_vec("$$I30")
+
+    let di: u64 = 0u64
+    while di < node_count {
+        let dir_nd: view WriterNode = w.nodes.get_view(di) ?? { fail .InvalidWriterInput }
+        if !dir_nd.is_dir {
+            dir_root_payloads.push([])
+            dir_is_large.push(false)
+            dir_alloc_runs.push([])
+            dir_alloc_bytes.push(0u64)
+            dir_alloc_blocks.push(0u64)
+            di += 1u64
+            continue
+        }
+
+        // Collect all direct children of `dir_nd.record_num` and sort by NTFS case-insensitive order.
+        let child_indices: Vec<u64> = []
+        let ci: u64 = 0u64
+        while ci < node_count {
+            let cnd: view WriterNode = w.nodes.get_view(ci) ?? { fail .InvalidWriterInput }
+            if cnd.record_num != MFT_RECORD_ROOT_DIR && cnd.parent_record_num == dir_nd.record_num {
+                child_indices.push(ci)
+            }
+            ci += 1u64
+        }
+
+        // Deterministic insertion sort by NTFS uppercase UTF-16 order.
+        let si: u64 = 1u64
+        while si < child_indices.len() {
+            let key_idx: u64 = child_indices[si]
+            let key_nd: view WriterNode = w.nodes.get_view(key_idx) ?? { fail .InvalidWriterInput }
+            let j: u64 = si
+            while j > 0u64 {
+                let prev_idx: u64 = child_indices[j - 1u64]
+                let prev_nd: view WriterNode = w.nodes.get_view(prev_idx) ?? { fail .InvalidWriterInput }
+                if cmp_utf8_ntfs_upcase(prev_nd.name, key_nd.name) == .Greater {
+                    child_indices[j] = prev_idx
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+            child_indices[j] = key_idx
+            si += 1u64
+        }
+
+        // Serialize each child's $FILE_NAME payload and flat IndexEntry.
+        let child_fn_payloads: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(child_indices.len())
+        let child_refs: Vec<FileRecordRef> = Vec.with_capacity<FileRecordRef>(child_indices.len())
+        let flat_entries: Vec<u8> = []
+        let parent_seq: u16 = if dir_nd.record_num == MFT_RECORD_ROOT_DIR { 5u16 } else { 1u16 }
+        let parent_ref: FileRecordRef = FileRecordRef {
+            record_number: dir_nd.record_num,
+            sequence_number: parent_seq,
+        }
+
+        let k: u64 = 0u64
+        while k < child_indices.len() {
+            let cidx: u64 = child_indices[k]
+            let cnd: view WriterNode = w.nodes.get_view(cidx) ?? { fail .InvalidWriterInput }
+            let cname_u16: Vec<u8> = utf8_to_utf16le_vec(cnd.name)
+            let fn_flags: u32 = if cnd.is_dir {
+                cnd.file_attrs | FILE_ATTR_DIRECTORY
+            } else {
+                cnd.file_attrs
+            }
+            let fn_alloc: u64 = if cnd.is_dir { 0u64 } else { node_alloc_size[cidx] }
+            let fn_size: u64 = if cnd.is_dir { 0u64 } else { cnd.logical_size }
+            let fn_pay: Vec<u8> = build_file_name_payload(
+                parent_ref,
+                cnd.timestamp,
+                fn_alloc,
+                fn_size,
+                fn_flags,
+                .Win32,
+                cname_u16.view_of(),
+            )
+            let cref: FileRecordRef = FileRecordRef {
+                record_number: cnd.record_num,
+                sequence_number: 1u16,
+            }
+            let ent: Vec<u8> = build_index_entry(cref, fn_pay.view_of(), false, 0i64)
+            append_slice(mut flat_entries, ent.view_of())
+            child_fn_payloads.push(move fn_pay)
+            child_refs.push(cref)
+            k += 1u64
+        }
+
+        // Check if flat entries fit comfortably in $INDEX_ROOT (leaving room for MFT headers + attrs).
+        let max_root_entries: u64 = if rec_size >= 4096u64 { 2000u64 } else { 420u64 }
+        let use_large: bool = (dir_nd.force_large_index && child_indices.len() > 0u64)
+            || (flat_entries.len() + 16u64 > max_root_entries)
+
+        if !use_large {
+            let last_ent: Vec<u8> = build_last_index_entry(false, 0i64)
+            append_slice(mut flat_entries, last_ent.view_of())
+            let ir_pay: Vec<u8> = build_index_root_payload(
+                w.config.index_block_size,
+                clusters_per_idx_i8,
+                false,
+                flat_entries.view_of(),
+            )
+            dir_root_payloads.push(move ir_pay)
+            dir_is_large.push(false)
+            dir_alloc_runs.push([])
+            dir_alloc_bytes.push(0u64)
+            dir_alloc_blocks.push(0u64)
+        } else {
+            // Partition sorted children into leaf "INDX" blocks with promoted separator keys in $INDEX_ROOT.
+            let max_indx_payload: u64 = idx_size - 128u64 // conservative headroom after INDX header + USA + LAST
+            let leaf_blocks: Vec<Vec<u8>> = []
+            let root_entries: Vec<u8> = []
+            let cur_leaf: Vec<u8> = []
+            let block_idx: u64 = 0u64
+
+            let ci2: u64 = 0u64
+            while ci2 < child_indices.len() {
+                let ent: Vec<u8> = build_index_entry(
+                    child_refs[ci2],
+                    child_fn_payloads[ci2].view_of(),
+                    false,
+                    0i64,
+                )
+                // If adding `ent` would fill this leaf block AND we already have at least one entry,
+                // flush current leaf block and promote `ci2` as separator key into $INDEX_ROOT!
+                if cur_leaf.len() > 0u64 && cur_leaf.len() + ent.len() + 16u64 > max_indx_payload {
+                    let leaf_last: Vec<u8> = build_last_index_entry(false, 0i64)
+                    append_slice(mut cur_leaf, leaf_last.view_of())
+                    let vcn: i64 = (block_idx * clusters_per_idx).to_i64()
+                    let blk: Vec<u8> = build_indx_block(vcn, cur_leaf.view_of(), w.config.index_block_size, false)?
+                    leaf_blocks.push(move blk)
+                    cur_leaf = []
+
+                    let sep: Vec<u8> = build_index_entry(
+                        child_refs[ci2],
+                        child_fn_payloads[ci2].view_of(),
+                        true,
+                        vcn,
+                    )
+                    append_slice(mut root_entries, sep.view_of())
+                    block_idx += 1u64
+                } else {
+                    append_slice(mut cur_leaf, ent.view_of())
+                }
+                ci2 += 1u64
+            }
+
+            // Flush final leaf block and point root's LAST_ENTRY to it.
+            let final_last: Vec<u8> = build_last_index_entry(false, 0i64)
+            append_slice(mut cur_leaf, final_last.view_of())
+            let final_vcn: i64 = (block_idx * clusters_per_idx).to_i64()
+            let final_blk: Vec<u8> = build_indx_block(final_vcn, cur_leaf.view_of(), w.config.index_block_size, false)?
+            leaf_blocks.push(move final_blk)
+
+            let root_last: Vec<u8> = build_last_index_entry(true, final_vcn)
+            append_slice(mut root_entries, root_last.view_of())
+
+            // If promoted separators overflow $INDEX_ROOT headroom, spill them into an internal
+            // "INDX" node (depth-2 B-tree) and have $INDEX_ROOT point to that internal node!
+            if root_entries.len() > max_root_entries {
+                let internal_vcn: i64 = ((block_idx + 1u64) * clusters_per_idx).to_i64()
+                let internal_blk: Vec<u8> = build_indx_block(
+                    internal_vcn,
+                    root_entries.view_of(),
+                    w.config.index_block_size,
+                    true,
+                )?
+                leaf_blocks.push(move internal_blk)
+                root_entries = build_last_index_entry(true, internal_vcn)
+            }
+
+            let ir_pay: Vec<u8> = build_index_root_payload(
+                w.config.index_block_size,
+                clusters_per_idx_i8,
+                true,
+                root_entries.view_of(),
+            )
+
+            // Concatenate all INDX leaf blocks into contiguous clusters for $INDEX_ALLOCATION.
+            let num_blocks: u64 = leaf_blocks.len()
+            let alloc_len: u64 = num_blocks * idx_size
+            let alloc_clusters: u64 = num_blocks * clusters_per_idx
+            let alloc_lcn: u64 = next_lcn
+            next_lcn += alloc_clusters
+
+            let all_indx: Vec<u8> = Vec.with_capacity<u8>(alloc_len)
+            let bi: u64 = 0u64
+            while bi < num_blocks {
+                append_slice(mut all_indx, leaf_blocks[bi].view_of())
+                bi += 1u64
+            }
+            cluster_writes_lcn.push(alloc_lcn)
+            cluster_writes_data.push(move all_indx)
+
+            dir_root_payloads.push(move ir_pay)
+            dir_is_large.push(true)
+            dir_alloc_runs.push([RunSpec { lcn: alloc_lcn, clusters: alloc_clusters, is_sparse: false }])
+            dir_alloc_bytes.push(alloc_len)
+            dir_alloc_blocks.push(num_blocks)
+        }
+        di += 1u64
+    }
+
+    // Pass 3: Allocate full image buffer and write Boot Sector, data clusters, MFT, and $MFTMirr.
+    let total_clusters: u64 = next_lcn
+    let total_bytes: u64 = checked_mul_u64(total_clusters, cs)?
+    let total_sectors: u64 = total_bytes / w.config.bytes_per_sector.to_u64()
+
+    let img_bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(total_bytes)
+    let img: Vec<u8> = std.bytes.Bytes.into_vec(move img_bytes)
+    let raw: [u8] = img.items.slice_mut(0u64, total_bytes)
+
+    // 3a. Write VBR / BPB Boot Sector (offset 0..512).
+    raw[0u64] = 0xEBu8
+    raw[1u64] = 0x52u8
+    raw[2u64] = 0x90u8
+    // "NTFS    "
+    raw[3u64] = 0x4Eu8
+    raw[4u64] = 0x54u8
+    raw[5u64] = 0x46u8
+    raw[6u64] = 0x53u8
+    raw[7u64] = 0x20u8
+    raw[8u64] = 0x20u8
+    raw[9u64] = 0x20u8
+    raw[10u64] = 0x20u8
+
+    store_u16_le(mut raw, 0x0Bu64, w.config.bytes_per_sector)
+    raw[0x0Du64] = w.config.sectors_per_cluster
+    raw[0x15u64] = 0xF8u8
+    store_u16_le(mut raw, 0x18u64, 63u16)
+    store_u16_le(mut raw, 0x1Au64, 255u16)
+    raw[0x24u64] = 0x80u8
+    raw[0x26u64] = 0x80u8
+    store_u64_le(mut raw, 0x28u64, total_sectors)
+    store_u64_le(mut raw, 0x30u64, mft_lcn)
+    store_u64_le(mut raw, 0x38u64, mft_mirror_lcn)
+
+    let fr_raw: i8 = if w.config.file_record_size == 1024u32 { -10i8 } else { -12i8 }
+    raw[0x40u64] = fr_raw.to_u8()
+    raw[0x44u64] = clusters_per_idx_i8.to_u8()
+    store_u64_le(mut raw, 0x48u64, w.config.volume_serial)
+    raw[510u64] = 0x55u8
+    raw[511u64] = 0xAAu8
+
+    // 3b. Copy all allocated data & INDX clusters into the image.
+    let wi: u64 = 0u64
+    while wi < cluster_writes_lcn.len() {
+        let off: u64 = cluster_writes_lcn[wi] * cs
+        let d: [u8] = cluster_writes_data[wi].view_of()
+        copy_bytes_into(mut raw, off, d, 0u64, d.len())
+        wi += 1u64
+    }
+
+    let root_ref: FileRecordRef = FileRecordRef {
+        record_number: MFT_RECORD_ROOT_DIR,
+        sequence_number: 5u16,
+    }
+    let mft_base: u64 = mft_lcn * cs
+
+    // 3c. Write Metadata MFT Records 0..15.
+    // Record 0: $MFT
+    {
+        let std_pay: Vec<u8> = build_std_info_payload(w.config.default_timestamp, FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM)
+        let fn_name: Vec<u8> = utf8_to_utf16le_vec("$$MFT")
+        let fn_pay: Vec<u8> = build_file_name_payload(
+            root_ref, w.config.default_timestamp, mft_clusters * cs, mft_bytes,
+            FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM, .Win32AndDos, fn_name.view_of(),
+        )
+        let mft_run_vec: Vec<u8> = encode_runlist([RunSpec { lcn: mft_lcn, clusters: mft_clusters, is_sparse: false }])?
+        let attrs: Vec<Vec<u8>> = [
+            build_resident_attr(ATTR_STANDARD_INFORMATION, 0u16, [], 0u8, std_pay.view_of()),
+            build_resident_attr(ATTR_FILE_NAME, 1u16, [], 1u8, fn_pay.view_of()),
+            build_non_resident_attr(
+                ATTR_DATA, 2u16, 0u16, [], (mft_clusters - 1u64).to_i64(), 0u8,
+                mft_clusters * cs, mft_bytes, mft_bytes, mft_run_vec.view_of(),
+            ),
+        ]
+        write_mft_record(mut raw[mft_base..mft_base + rec_size], 0u64, 1u16, MFT_FLAG_IN_USE, attrs.view_of(), w.config.file_record_size)?
+    }
+
+    // Record 1: $MFTMirr
+    {
+        let std_pay: Vec<u8> = build_std_info_payload(w.config.default_timestamp, FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM)
+        let fn_name: Vec<u8> = utf8_to_utf16le_vec("$$MFTMirr")
+        let fn_pay: Vec<u8> = build_file_name_payload(
+            root_ref, w.config.default_timestamp, mirr_clusters * cs, mirr_bytes,
+            FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM, .Win32AndDos, fn_name.view_of(),
+        )
+        let mirr_run: Vec<u8> = encode_runlist([RunSpec { lcn: mft_mirror_lcn, clusters: mirr_clusters, is_sparse: false }])?
+        let attrs: Vec<Vec<u8>> = [
+            build_resident_attr(ATTR_STANDARD_INFORMATION, 0u16, [], 0u8, std_pay.view_of()),
+            build_resident_attr(ATTR_FILE_NAME, 1u16, [], 1u8, fn_pay.view_of()),
+            build_non_resident_attr(
+                ATTR_DATA, 2u16, 0u16, [], (mirr_clusters - 1u64).to_i64(), 0u8,
+                mirr_clusters * cs, mirr_bytes, mirr_bytes, mirr_run.view_of(),
+            ),
+        ]
+        let roff: u64 = mft_base + rec_size
+        write_mft_record(mut raw[roff..roff + rec_size], 1u64, 1u16, MFT_FLAG_IN_USE, attrs.view_of(), w.config.file_record_size)?
+    }
+
+    // Record 3: $Volume
+    {
+        let std_pay: Vec<u8> = build_std_info_payload(w.config.default_timestamp, FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM)
+        let fn_name: Vec<u8> = utf8_to_utf16le_vec("$$Volume")
+        let fn_pay: Vec<u8> = build_file_name_payload(
+            root_ref, w.config.default_timestamp, 0u64, 0u64,
+            FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM, .Win32AndDos, fn_name.view_of(),
+        )
+        let vol_name_u16: Vec<u8> = utf8_to_utf16le_vec(w.config.volume_label)
+        let vol_info_pay: Vec<u8> = Vec.with_capacity<u8>(12u64)
+        append_zeros(mut vol_info_pay, 8u64)
+        vol_info_pay.push(w.config.major_version)
+        vol_info_pay.push(w.config.minor_version)
+        append_u16_le(mut vol_info_pay, w.config.volume_flags)
+
+        let attrs: Vec<Vec<u8>> = [
+            build_resident_attr(ATTR_STANDARD_INFORMATION, 0u16, [], 0u8, std_pay.view_of()),
+            build_resident_attr(ATTR_FILE_NAME, 1u16, [], 1u8, fn_pay.view_of()),
+            build_resident_attr(ATTR_VOLUME_NAME, 2u16, [], 0u8, vol_name_u16.view_of()),
+            build_resident_attr(ATTR_VOLUME_INFORMATION, 3u16, [], 0u8, vol_info_pay.view_of()),
+        ]
+        let roff: u64 = mft_base + (3u64 * rec_size)
+        write_mft_record(mut raw[roff..roff + rec_size], 3u64, 3u16, MFT_FLAG_IN_USE, attrs.view_of(), w.config.file_record_size)?
+    }
+
+    // Record 10: $UpCase (when enabled)
+    if w.config.include_upcase {
+        let std_pay: Vec<u8> = build_std_info_payload(w.config.default_timestamp, FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM)
+        let fn_name: Vec<u8> = utf8_to_utf16le_vec("$$UpCase")
+        let up_size: u64 = 131_072u64
+        let fn_pay: Vec<u8> = build_file_name_payload(
+            root_ref, w.config.default_timestamp, upcase_clusters * cs, up_size,
+            FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM, .Win32AndDos, fn_name.view_of(),
+        )
+        let up_run: Vec<u8> = encode_runlist([RunSpec { lcn: upcase_lcn, clusters: upcase_clusters, is_sparse: false }])?
+        let attrs: Vec<Vec<u8>> = [
+            build_resident_attr(ATTR_STANDARD_INFORMATION, 0u16, [], 0u8, std_pay.view_of()),
+            build_resident_attr(ATTR_FILE_NAME, 1u16, [], 1u8, fn_pay.view_of()),
+            build_non_resident_attr(
+                ATTR_DATA, 2u16, 0u16, [], (upcase_clusters - 1u64).to_i64(), 0u8,
+                upcase_clusters * cs, up_size, up_size, up_run.view_of(),
+            ),
+        ]
+        let roff: u64 = mft_base + (MFT_RECORD_UPCASE * rec_size)
+        write_mft_record(mut raw[roff..roff + rec_size], MFT_RECORD_UPCASE, 10u16, MFT_FLAG_IN_USE, attrs.view_of(), w.config.file_record_size)?
+    }
+
+    // 3d. Write Root Directory (node 0 -> record 5) and all user directories & files.
+    let wi2: u64 = 0u64
+    while wi2 < node_count {
+        let nd: view WriterNode = w.nodes.get_view(wi2) ?? { fail .InvalidWriterInput }
+        let rec_num: u64 = nd.record_num
+        let seq: u16 = if rec_num == MFT_RECORD_ROOT_DIR { 5u16 } else { 1u16 }
+        let parent_seq: u16 = if nd.parent_record_num == MFT_RECORD_ROOT_DIR { 5u16 } else { 1u16 }
+        let p_ref: FileRecordRef = FileRecordRef {
+            record_number: nd.parent_record_num,
+            sequence_number: parent_seq,
+        }
+        let name_u16: Vec<u8> = utf8_to_utf16le_vec(nd.name)
+        let std_pay: Vec<u8> = build_std_info_payload(nd.timestamp, nd.file_attrs)
+
+        let attrs: Vec<Vec<u8>> = []
+        attrs.push(build_resident_attr(ATTR_STANDARD_INFORMATION, 0u16, [], 0u8, std_pay.view_of()))
+
+        if nd.is_dir {
+            let fn_pay: Vec<u8> = build_file_name_payload(
+                p_ref, nd.timestamp, 0u64, 0u64,
+                nd.file_attrs | FILE_ATTR_DIRECTORY, .Win32, name_u16.view_of(),
+            )
+            attrs.push(build_resident_attr(ATTR_FILE_NAME, 1u16, [], 1u8, fn_pay.view_of()))
+            attrs.push(build_resident_attr(
+                ATTR_INDEX_ROOT, 2u16, i30_u16.view_of(), 0u8, dir_root_payloads[wi2].view_of(),
+            ))
+            if dir_is_large[wi2] {
+                let ia_runs: Vec<u8> = encode_runlist(dir_alloc_runs[wi2].view_of())?
+                let ia_bytes: u64 = dir_alloc_bytes[wi2]
+                let ia_clusters: u64 = ia_bytes / cs
+                attrs.push(build_non_resident_attr(
+                    ATTR_INDEX_ALLOCATION, 3u16, 0u16, i30_u16.view_of(),
+                    (ia_clusters - 1u64).to_i64(), 0u8, ia_bytes, ia_bytes, ia_bytes, ia_runs.view_of(),
+                ))
+                // $BITMAP attribute for "$I30" with 1 bit per allocated INDX block.
+                let bmp_bytes: u64 = align_up_8(div_ceil_u64(dir_alloc_blocks[wi2], 8u64)?)?
+                let bmp_sz: u64 = if bmp_bytes < 8u64 { 8u64 } else { bmp_bytes }
+                let bmp_b: std.bytes.Bytes = std.bytes.Bytes.zeroed(bmp_sz)
+                let bmp: Vec<u8> = std.bytes.Bytes.into_vec(move bmp_b)
+                let bi2: u64 = 0u64
+                while bi2 < dir_alloc_blocks[wi2] {
+                    bmp[bi2 / 8u64] = bmp[bi2 / 8u64] | (1u8 << (bi2 & 7u64).to_u8())
+                    bi2 += 1u64
+                }
+                attrs.push(build_resident_attr(ATTR_BITMAP, 4u16, i30_u16.view_of(), 0u8, bmp.view_of()))
+            }
+            let roff: u64 = mft_base + (rec_num * rec_size)
+            write_mft_record(
+                mut raw[roff..roff + rec_size], rec_num, seq,
+                MFT_FLAG_IN_USE | MFT_FLAG_IS_DIRECTORY, attrs.view_of(), w.config.file_record_size,
+            )?
+        } else {
+            let fn_pay: Vec<u8> = build_file_name_payload(
+                p_ref, nd.timestamp, node_alloc_size[wi2], nd.logical_size,
+                nd.file_attrs, .Win32, name_u16.view_of(),
+            )
+            attrs.push(build_resident_attr(ATTR_FILE_NAME, 1u16, [], 1u8, fn_pay.view_of()))
+            if node_is_resident[wi2] {
+                attrs.push(build_resident_attr(ATTR_DATA, 2u16, [], 0u8, nd.data.view_of()))
+            } else {
+                let dr: Vec<u8> = encode_runlist(node_runs[wi2].view_of())?
+                attrs.push(build_non_resident_attr(
+                    ATTR_DATA, 2u16, node_data_flags[wi2], [], node_highest_vcn[wi2],
+                    node_comp_unit[wi2], node_alloc_size[wi2], nd.logical_size,
+                    nd.logical_size, dr.view_of(),
+                ))
+            }
+            let roff: u64 = mft_base + (rec_num * rec_size)
+            write_mft_record(
+                mut raw[roff..roff + rec_size], rec_num, seq,
+                MFT_FLAG_IN_USE, attrs.view_of(), w.config.file_record_size,
+            )?
+        }
+        wi2 += 1u64
+    }
+
+    // 3e. Populate $MFTMirr with copies of MFT records 0..3.
+    let mirr_off: u64 = mft_mirror_lcn * cs
+    let mi: u64 = 0u64
+    while mi < mirr_bytes {
+        raw[mirr_off + mi] = raw[mft_base + mi]
+        mi += 1u64
+    }
+
+    img
+}

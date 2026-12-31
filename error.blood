@@ -1,0 +1,564 @@
+/// Zero-allocation error taxonomy (`NtfsError`), decompression / traversal resource
+/// limits (`NtfsLimits`), checked arithmetic, little-endian helpers, and zero-alloc
+/// UTF-16LE <-> UTF-8 codecs shared across all `ntfs_image` modules.
+namespace ntfs_image
+
+/// Recoverable NTFS parsing, validation, USA fixup, B-tree, LZNT1, and image-building errors.
+@derive(Copy, Eq, Show)
+pub enum NtfsError {
+    /// Image or buffer ended before the required number of bytes was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked integer arithmetic overflowed or underflowed format bounds.
+    IntegerOverflow
+
+    // -- Boot Sector / BPB errors --
+
+    /// Boot sector OEM ID at offset `3..11` was not `"NTFS    "`.
+    InvalidOemId
+    /// Boot sector signature at offset `510..512` was not `[0x55, 0xAA]`.
+    InvalidBootSignature { pub lo: u8, pub hi: u8 }
+    /// BPB `bytes_per_sector` was not a power of two in `512..=4096`.
+    InvalidBytesPerSector { pub value: u16 }
+    /// BPB `sectors_per_cluster` was invalid or exceeded Windows NTFS limits.
+    InvalidSectorsPerCluster { pub raw: u8 }
+    /// Computed `cluster_size` fell outside `512..=2_097_152`.
+    InvalidClusterSize { pub value: u32 }
+    /// BPB `total_sectors` was zero or overflowed volume byte size.
+    InvalidTotalSectors { pub value: u64 }
+    /// BPB `mft_lcn` was zero or lay outside the volume.
+    InvalidMftLcn { pub lcn: u64 }
+    /// BPB signed-byte `clusters_per_file_record` or `clusters_per_index_block` was invalid.
+    InvalidRecordSize { pub raw: i8 }
+
+    // -- MFT Record & USA Fixup errors --
+
+    /// MFT or INDX record magic did not match `"FILE"` or `"INDX"`.
+    InvalidRecordMagic { pub expected_file: bool }
+    /// MFT record is not marked `IN_USE` (`flags & 0x0001 == 0`).
+    RecordNotInUse { pub record_number: u64 }
+    /// Record `used_size` or `allocated_size` exceeded record bounds or was malformed.
+    InvalidRecordSizes { pub used: u32, pub allocated: u32, pub record_size: u32 }
+    /// Record `first_attr_offset` lay outside header/used bounds.
+    InvalidFirstAttrOffset { pub offset: u16 }
+    /// Update Sequence Array (USA) offset or count was invalid for this record.
+    InvalidUsaBounds { pub usa_offset: u16, pub usa_count: u16, pub record_size: u64 }
+    /// Sector tail 2-byte signature did not match the Update Sequence Number (USN).
+    UsaMismatch { pub sector: u16, pub expected_usn: u16, pub actual_tail: u16 }
+    /// Requested MFT record number lay outside the `$MFT` `$DATA` stream.
+    MftRecordOutOfBounds { pub record_number: u64 }
+
+    // -- Attribute & Data Run errors --
+
+    /// Attribute header length was `< 16`, unaligned/zero, or exceeded record `used_size`.
+    InvalidAttributeHeader { pub offset: u64 }
+    /// Attribute name offset/length exceeded attribute bounds.
+    InvalidAttributeName { pub offset: u64 }
+    /// Resident attribute value offset/length exceeded attribute bounds.
+    InvalidResidentBounds { pub offset: u64 }
+    /// Non-resident attribute header or data runs offset exceeded attribute bounds.
+    InvalidNonResidentHeader { pub offset: u64 }
+    /// Data run header had invalid byte counts (`len_bytes` or `off_bytes > 8` or `clusters == 0`).
+    InvalidDataRunHeader { pub offset: u64, pub header: u8 }
+    /// Data run delta LCN underflowed below 0 or overflowed `u64` / volume bounds.
+    InvalidDataRunLcn { pub offset: u64 }
+    /// Expected attribute type was not found on the MFT record.
+    AttributeNotFound { pub attr_type: u32 }
+    /// Attribute was resident when non-resident was required (or vice versa).
+    UnexpectedResidency { pub attr_type: u32 }
+    /// Structured attribute value (`$STANDARD_INFORMATION`, `$FILE_NAME`, `$VOLUME_*`, `$INDEX_*`) was too short or malformed.
+    InvalidStructuredValue { pub attr_type: u32 }
+    /// `$FILE_NAME` namespace byte was outside `0..=3`.
+    InvalidFileNamespace { pub raw: u8 }
+
+    // -- Directory Index & Path errors --
+
+    /// `$INDEX_ROOT` or `$INDEX_ALLOCATION` node header offsets/sizes were invalid.
+    InvalidIndexNode { pub offset: u64 }
+    /// Index entry length was `< 16` or exceeded node bounds.
+    InvalidIndexEntry { pub offset: u64 }
+    /// Subnode VCN in `$INDEX_ALLOCATION` was negative, out of bounds, or did not match the `INDX` header VCN.
+    InvalidIndexVcn { pub expected: i64, pub actual: i64 }
+    /// Large index (`flags & 0x01`) lacked a `$INDEX_ALLOCATION` attribute.
+    MissingIndexAllocation
+    /// B-tree depth exceeded `NtfsLimits.max_btree_depth`.
+    BTreeDepthExceeded { pub depth: u32 }
+    /// Expected a directory record (`IS_DIRECTORY`).
+    NotADirectory
+    /// Expected a non-directory file record.
+    IsADirectory
+    /// Named child or path was not found.
+    NotFound
+    /// Path was malformed or exceeded maximum nesting depth.
+    InvalidPath
+
+    // -- LZNT1 & Compression errors --
+
+    /// LZNT1 chunk header signature nibble (`bits 12..14`) was not `0x3`.
+    Lznt1InvalidSignature { pub header: u16 }
+    /// LZNT1 chunk payload exceeded input buffer or decoded chunk exceeded 4096 bytes.
+    Lznt1CorruptChunk { pub offset: u64 }
+    /// LZNT1 back-reference offset was zero or reached before the start of the current 4096B chunk.
+    Lznt1InvalidBackref { pub offset: u64, pub dist: u64 }
+    /// Decompressed output exceeded `NtfsLimits.max_decompressed_bytes` (anti-zip-bomb guard).
+    DecompressedLimitExceeded { pub limit: u64 }
+    /// Compression unit or encrypted stream is unsupported for direct cleartext reading.
+    UnsupportedStreamFlags { pub flags: u16 }
+
+    // -- Buffer & Writer errors --
+
+    /// Caller-provided output buffer was smaller than required.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Invalid configuration or input supplied to `NtfsImageWriter`.
+    InvalidWriterInput
+}
+
+/// Anti-zip-bomb and traversal safety limits for NTFS decompression and B-tree walking.
+@derive(Copy, Eq, Show)
+pub struct NtfsLimits {
+    /// Maximum decompressed bytes permitted from a single LZNT1 stream (default `16 MiB`).
+    pub max_decompressed_bytes: u64
+    /// Maximum NTFS B-tree depth allowed during directory traversal or lookup (default `16`).
+    pub max_btree_depth: u32
+    /// Maximum total index entries visited in a single directory scan (default `1_000_000`).
+    pub max_dir_entries: u64
+    /// Maximum path depth (segments) allowed in `lookup_path` (default `64`).
+    pub max_path_depth: u32
+}
+
+/// Conservative production defaults (`16 MiB` LZNT1 cap, B-tree depth `16`, path depth `64`).
+@inline(always)
+pub fn NtfsLimits.default_limits() -> NtfsLimits {
+    NtfsLimits {
+        max_decompressed_bytes: 16u64 * 1024u64 * 1024u64,
+        max_btree_depth: 16u32,
+        max_dir_entries: 1_000_000u64,
+        max_path_depth: 64u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Little-Endian Byte Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { NtfsError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { NtfsError } {
+    if b > a {
+        fail .IntegerOverflow
+    }
+    a - b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { NtfsError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+@inline(always)
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 fails { NtfsError } {
+    if d == 0u64 {
+        fail .IntegerOverflow
+    }
+    if n == 0u64 {
+        return 0u64
+    }
+    ((n - 1u64) / d) + 1u64
+}
+
+@inline(always)
+pub fn align_up_8(n: u64) -> u64 fails { NtfsError } {
+    let rem: u64 = n & 7u64
+    if rem == 0u64 {
+        n
+    } else {
+        checked_add_u64(n, 8u64 - rem)?
+    }
+}
+
+@inline(always)
+pub fn load_u16_le(b: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_le(b, off)
+}
+
+@inline(always)
+pub fn load_u32_le(b: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(b, off)
+}
+
+@inline(always)
+pub fn load_u64_le(b: [u8], off: u64) -> u64 {
+    let lo: u64 = std.bytes.load_u32_le(b, off).to_u64()
+    let hi: u64 = std.bytes.load_u32_le(b, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn load_i64_le(b: [u8], off: u64) -> i64 {
+    load_u64_le(b, off).to_i64()
+}
+
+@inline(always)
+pub fn store_u16_le(mut b: [u8], off: u64, v: u16) {
+    b[off] = (v & 0xFFu16).to_u8()
+    b[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+@inline(always)
+pub fn store_u32_le(mut b: [u8], off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@inline(always)
+pub fn store_u64_le(mut b: [u8], off: u64, v: u64) {
+    store_u32_le(mut b, off, (v & 0xFFFF_FFFFu64).to_u32())
+    store_u32_le(mut b, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+pub fn copy_bytes_into(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+@inline(always)
+pub fn fill_bytes_zero(mut dst: [u8], dst_off: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[dst_off + i] = 0u8
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation UTF-16LE <-> UTF-8 Helpers
+// ---------------------------------------------------------------------------
+
+/// Write a single Unicode scalar value `cp` as UTF-8 into `dst[out_pos..]`.
+@inline(always)
+priv fn write_utf8_cp(mut dst: [u8], out_pos: u64, cp: u32) -> u64 fails { NtfsError } {
+    let cap: u64 = dst.len()
+    if cp < 0x80u32 {
+        if cap - out_pos < 1u64 {
+            fail .BufferTooSmall { needed: out_pos + 1u64, available: cap }
+        }
+        dst[out_pos] = cp.to_u8()
+        out_pos + 1u64
+    } else if cp < 0x800u32 {
+        if cap - out_pos < 2u64 {
+            fail .BufferTooSmall { needed: out_pos + 2u64, available: cap }
+        }
+        dst[out_pos] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        dst[out_pos + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        out_pos + 2u64
+    } else if cp < 0x1_0000u32 {
+        if cap - out_pos < 3u64 {
+            fail .BufferTooSmall { needed: out_pos + 3u64, available: cap }
+        }
+        dst[out_pos] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        dst[out_pos + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        dst[out_pos + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        out_pos + 3u64
+    } else {
+        if cap - out_pos < 4u64 {
+            fail .BufferTooSmall { needed: out_pos + 4u64, available: cap }
+        }
+        dst[out_pos] = (0xF0u32 | ((cp >> 18u32) & 0x07u32)).to_u8()
+        dst[out_pos + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+        dst[out_pos + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        dst[out_pos + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        out_pos + 4u64
+    }
+}
+
+/// Zero-allocation UTF-16LE -> UTF-8 decoder (with full surrogate pair handling and `U+FFFD`
+/// replacement for unpaired surrogates, matching `char::decode_utf16`).
+///
+/// Returns the number of UTF-8 bytes written into `dst`.
+pub fn utf16le_to_utf8_into(src: [u8], mut dst: [u8]) -> u64 fails { NtfsError } {
+    let nbytes: u64 = src.len() & (std.u64.MAX - 1u64)
+    let i: u64 = 0u64
+    let out_pos: u64 = 0u64
+    while i < nbytes {
+        let u: u16 = load_u16_le(src, i)
+        i += 2u64
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            // High surrogate: look ahead for matching low surrogate.
+            if i < nbytes {
+                let lo: u16 = load_u16_le(src, i)
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    i += 2u64
+                    let cp: u32 = 0x1_0000u32
+                        + (((u - 0xD800u16).to_u32() << 10u32) | (lo - 0xDC00u16).to_u32())
+                    out_pos = write_utf8_cp(mut dst, out_pos, cp)?
+                    continue
+                }
+            }
+            out_pos = write_utf8_cp(mut dst, out_pos, 0xFFFDu32)?
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            // Unpaired low surrogate.
+            out_pos = write_utf8_cp(mut dst, out_pos, 0xFFFDu32)?
+        } else {
+            out_pos = write_utf8_cp(mut dst, out_pos, u.to_u32())?
+        }
+    }
+    out_pos
+}
+
+/// ASCII-focused BMP uppercase folding helper (ASCII `'a'..'z'` -> `'A'..'Z'`, Latin-1 Supplement
+/// lowercase `0xE0..0xF6`, `0xF8..0xFE` -> `-0x20`).
+@inline(always)
+pub fn upcase_u16(u: u16) -> u16 {
+    if u >= 0x0061u16 && u <= 0x007Au16 {
+        u - 0x0020u16
+    } else if (u >= 0x00E0u16 && u <= 0x00F6u16) || (u >= 0x00F8u16 && u <= 0x00FEu16) {
+        u - 0x0020u16
+    } else {
+        u
+    }
+}
+
+/// Decode one UTF-8 scalar starting at `s[pos]`, returning `(codepoint, next_pos)`.
+priv fn decode_utf8_at(s: [u8], pos: u64) -> (u32, u64) {
+    let n: u64 = s.len()
+    let b0: u8 = s[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), pos + 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < n {
+        let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (s[pos + 1u64] & 0x3Fu8).to_u32()
+        return (cp, pos + 2u64)
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < n {
+        let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((s[pos + 1u64] & 0x3Fu8).to_u32() << 6u32)
+            | (s[pos + 2u64] & 0x3Fu8).to_u32()
+        return (cp, pos + 3u64)
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < n {
+        let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((s[pos + 1u64] & 0x3Fu8).to_u32() << 12u32)
+            | ((s[pos + 2u64] & 0x3Fu8).to_u32() << 6u32)
+            | (s[pos + 3u64] & 0x3Fu8).to_u32()
+        return (cp, pos + 4u64)
+    }
+    (0xFFFDu32, pos + 1u64)
+}
+
+/// Zero-allocation equality check between a UTF-16LE slice and a UTF-8 slice.
+pub fn utf16le_eq_utf8(u16_le: [u8], utf8: [u8], case_insensitive: bool) -> bool {
+    if (u16_le.len() & 1u64) != 0u64 {
+        return false
+    }
+    let ui: u64 = 0u64
+    let un: u64 = u16_le.len()
+    let si: u64 = 0u64
+    let sn: u64 = utf8.len()
+    while ui < un && si < sn {
+        let (cp, next_si): (u32, u64) = decode_utf8_at(utf8, si)
+        si = next_si
+        if cp < 0x1_0000u32 {
+            let a: u16 = load_u16_le(u16_le, ui)
+            ui += 2u64
+            let b: u16 = cp.to_u16()
+            if case_insensitive {
+                if upcase_u16(a) != upcase_u16(b) {
+                    return false
+                }
+            } else {
+                if a != b {
+                    return false
+                }
+            }
+        } else {
+            if ui + 4u64 > un {
+                return false
+            }
+            let adj: u32 = cp - 0x1_0000u32
+            let hi_want: u16 = (0xD800u32 + (adj >> 10u32)).to_u16()
+            let lo_want: u16 = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+            let hi_got: u16 = load_u16_le(u16_le, ui)
+            let lo_got: u16 = load_u16_le(u16_le, ui + 2u64)
+            ui += 4u64
+            if hi_got != hi_want || lo_got != lo_want {
+                return false
+            }
+        }
+    }
+    ui == un && si == sn
+}
+
+/// Zero-allocation case-insensitive comparison (`-1`, `0`, `+1`) of a UTF-8 target against a
+/// UTF-16LE key using NTFS uppercase code-unit ordering (matches `$UpCase` for ASCII/Latin-1).
+pub fn cmp_utf8_to_utf16le_upcase(target_utf8: [u8], key_u16le: [u8]) -> i32 {
+    let kn: u64 = key_u16le.len() & (std.u64.MAX - 1u64)
+    let ki: u64 = 0u64
+    let ti: u64 = 0u64
+    let tn: u64 = target_utf8.len()
+    // Pending low surrogate for supplementary code points in `target_utf8`.
+    let has_pending_lo: bool = false
+    let pending_lo: u16 = 0u16
+
+    loop {
+        let has_t: bool = has_pending_lo || (ti < tn)
+        let has_k: bool = ki < kn
+        if !has_t && !has_k {
+            return 0i32
+        }
+        if !has_t {
+            return -1i32
+        }
+        if !has_k {
+            return 1i32
+        }
+        let tu: u16 = if has_pending_lo {
+            has_pending_lo = false
+            pending_lo
+        } else {
+            let (cp, next_ti): (u32, u64) = decode_utf8_at(target_utf8, ti)
+            ti = next_ti
+            if cp < 0x1_0000u32 {
+                cp.to_u16()
+            } else {
+                let adj: u32 = cp - 0x1_0000u32
+                has_pending_lo = true
+                pending_lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+                (0xD800u32 + (adj >> 10u32)).to_u16()
+            }
+        }
+        let ku: u16 = load_u16_le(key_u16le, ki)
+        ki += 2u64
+        let ta: u16 = upcase_u16(tu)
+        let ka: u16 = upcase_u16(ku)
+        if ta < ka {
+            return -1i32
+        }
+        if ta > ka {
+            return 1i32
+        }
+    }
+}
+
+/// Encode UTF-8 bytes into a UTF-16LE `Vec<u8>` (used by `NtfsImageWriter` and tests).
+pub fn utf8_to_utf16le_vec(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() * 2u64)
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let (cp, next_i): (u32, u64) = decode_utf8_at(s, i)
+        i = next_i
+        if cp < 0x1_0000u32 {
+            let u: u16 = cp.to_u16()
+            out.push((u & 0xFFu16).to_u8())
+            out.push(((u >> 8u16) & 0xFFu16).to_u8())
+        } else {
+            let adj: u32 = cp - 0x1_0000u32
+            let hi: u16 = (0xD800u32 + (adj >> 10u32)).to_u16()
+            let lo: u16 = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+            out.push((hi & 0xFFu16).to_u8())
+            out.push(((hi >> 8u16) & 0xFFu16).to_u8())
+            out.push((lo & 0xFFu16).to_u8())
+            out.push(((lo >> 8u16) & 0xFFu16).to_u8())
+        }
+    }
+    out
+}
+
+/// Compare two UTF-8 strings using NTFS case-insensitive UTF-16 uppercase ordering.
+pub fn cmp_utf8_ntfs_upcase(a: [u8], b: [u8]) -> Ordering {
+    let ai: u64 = 0u64
+    let bi: u64 = 0u64
+    let an: u64 = a.len()
+    let bn: u64 = b.len()
+    let has_a_lo: bool = false
+    let a_lo: u16 = 0u16
+    let has_b_lo: bool = false
+    let b_lo: u16 = 0u16
+
+    loop {
+        let ha: bool = has_a_lo || (ai < an)
+        let hb: bool = has_b_lo || (bi < bn)
+        if !ha && !hb {
+            return .Equal
+        }
+        if !ha {
+            return .Less
+        }
+        if !hb {
+            return .Greater
+        }
+        let au: u16 = if has_a_lo {
+            has_a_lo = false
+            a_lo
+        } else {
+            let (cp, ni): (u32, u64) = decode_utf8_at(a, ai)
+            ai = ni
+            if cp < 0x1_0000u32 {
+                cp.to_u16()
+            } else {
+                let adj: u32 = cp - 0x1_0000u32
+                has_a_lo = true
+                a_lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+                (0xD800u32 + (adj >> 10u32)).to_u16()
+            }
+        }
+        let bu: u16 = if has_b_lo {
+            has_b_lo = false
+            b_lo
+        } else {
+            let (cp, ni): (u32, u64) = decode_utf8_at(b, bi)
+            bi = ni
+            if cp < 0x1_0000u32 {
+                cp.to_u16()
+            } else {
+                let adj: u32 = cp - 0x1_0000u32
+                has_b_lo = true
+                b_lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+                (0xD800u32 + (adj >> 10u32)).to_u16()
+            }
+        }
+        let ua: u16 = upcase_u16(au)
+        let ub: u16 = upcase_u16(bu)
+        if ua < ub {
+            return .Less
+        }
+        if ua > ub {
+            return .Greater
+        }
+    }
+}

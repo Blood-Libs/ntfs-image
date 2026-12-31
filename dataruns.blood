@@ -1,0 +1,265 @@
+/// Zero-allocation NTFS non-resident Data Run runlist decoder (`DataRunIter`) and encoder.
+///
+/// Decodes variable-length NTFS runlist tuples `(header, length[lo4], offset_delta[hi4])`:
+/// - `header == 0x00`: end of runlist
+/// - `lo4 = header & 0x0F`: unsigned little-endian cluster count (`1..=8` bytes, must be `> 0`)
+/// - `hi4 = header >> 4`: signed two's-complement little-endian LCN delta (`0..=8` bytes)
+/// - `hi4 == 0` (or decoded `delta == 0`): sparse run (zero-filled on read, does not modify `prev_lcn`)
+namespace ntfs_image
+
+/// Decoded NTFS Data Run representing either a physical cluster extent or a sparse hole.
+@derive(Copy, Eq, Show)
+pub struct DataRun {
+    /// Absolute starting Logical Cluster Number (`0` when `is_sparse == true`).
+    pub lcn: u64
+    /// Number of contiguous clusters in this run (`> 0`).
+    pub clusters: u64
+    /// `true` if this run is a sparse (unallocated, zero-filled) hole.
+    pub is_sparse: bool
+    /// Total byte length of this run (`clusters * cluster_size`).
+    pub byte_len: u64
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over a raw NTFS Data Run byte slice.
+@derive(Copy)
+pub struct DataRunIter {
+    priv runs: [u8]
+    priv offset: u64
+    priv prev_lcn: u64
+    priv cluster_size: u64
+    priv done: bool
+}
+
+/// Construct a zero-allocation `DataRunIter` over `runs` with `cluster_size` bytes per cluster.
+@inline(always)
+pub fn DataRunIter.new(runs: [u8], cluster_size: u32) -> DataRunIter from { runs } {
+    DataRunIter {
+        runs,
+        offset: 0u64,
+        prev_lcn: 0u64,
+        cluster_size: cluster_size.to_u64(),
+        done: false,
+    }
+}
+
+/// Decode an unsigned little-endian integer of `n` bytes (`1..=8`).
+@inline(always)
+priv fn decode_var_u64(b: [u8], off: u64, n: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        v = v | (b[off + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    v
+}
+
+/// Decode a signed two's-complement little-endian integer of `n` bytes (`1..=8`).
+@inline(always)
+@overflow(wrap)
+priv fn decode_var_i64(b: [u8], off: u64, n: u64) -> i64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        v = v | (b[off + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    if n < 8u64 && (b[off + n - 1u64] & 0x80u8) != 0u8 {
+        let mask: u64 = std.u64.MAX << (n * 8u64)
+        v = v | mask
+    }
+    v.to_i64()
+}
+
+/// Compute unsigned magnitude `|delta|` for a negative `i64` (including `i64::MIN`).
+@inline(always)
+@overflow(wrap)
+priv fn neg_i64_abs_u64(delta: i64) -> u64 {
+    0u64 - delta.to_u64()
+}
+
+/// Checked `prev_lcn + delta` where `delta` is a signed relative LCN offset.
+@inline(always)
+priv fn checked_add_lcn(prev_lcn: u64, delta: i64, err_off: u64) -> u64 fails { NtfsError } {
+    if delta >= 0i64 {
+        let d: u64 = delta.to_u64()
+        if d > std.u64.MAX - prev_lcn {
+            fail .InvalidDataRunLcn { offset: err_off }
+        }
+        prev_lcn + d
+    } else {
+        let mag: u64 = neg_i64_abs_u64(delta)
+        if mag > prev_lcn {
+            fail .InvalidDataRunLcn { offset: err_off }
+        }
+        prev_lcn - mag
+    }
+}
+
+/// Yield the next `DataRun` from this runlist, or `.None` at the `0x00` terminator / slice end.
+pub fn DataRunIter.next(mut it: DataRunIter) -> Option<DataRun> fails { NtfsError } {
+    if it.done || it.offset >= it.runs.len() {
+        it.done = true
+        return .None
+    }
+
+    let start_off: u64 = it.offset
+    let header: u8 = it.runs[start_off]
+    if header == 0u8 {
+        it.done = true
+        it.offset = it.runs.len()
+        return .None
+    }
+
+    let len_bytes: u64 = (header & 0x0Fu8).to_u64()
+    let off_bytes: u64 = ((header >> 4u8) & 0x0Fu8).to_u64()
+    if len_bytes == 0u64 || len_bytes > 8u64 || off_bytes > 8u64 {
+        fail .InvalidDataRunHeader { offset: start_off, header }
+    }
+
+    let needed: u64 = 1u64 + len_bytes + off_bytes
+    if start_off + needed > it.runs.len() {
+        fail .InvalidDataRunHeader { offset: start_off, header }
+    }
+
+    let clusters: u64 = decode_var_u64(it.runs, start_off + 1u64, len_bytes)
+    if clusters == 0u64 {
+        fail .InvalidDataRunHeader { offset: start_off, header }
+    }
+    let byte_len: u64 = checked_mul_u64(clusters, it.cluster_size)?
+
+    if off_bytes == 0u64 {
+        it.offset = start_off + needed
+        return .Some(DataRun {
+            lcn: 0u64,
+            clusters,
+            is_sparse: true,
+            byte_len,
+        })
+    }
+
+    let delta: i64 = decode_var_i64(it.runs, start_off + 1u64 + len_bytes, off_bytes)
+    if delta == 0i64 {
+        // Matches upstream `ntfs`: a zero VCN delta denotes a sparse run and preserves `prev_lcn`.
+        it.offset = start_off + needed
+        return .Some(DataRun {
+            lcn: 0u64,
+            clusters,
+            is_sparse: true,
+            byte_len,
+        })
+    }
+
+    let new_lcn: u64 = checked_add_lcn(it.prev_lcn, delta, start_off)?
+    it.prev_lcn = new_lcn
+    it.offset = start_off + needed
+    .Some(DataRun {
+        lcn: new_lcn,
+        clusters,
+        is_sparse: false,
+        byte_len,
+    })
+}
+
+/// Resolve a byte offset within a non-resident attribute runlist to a physical byte offset
+/// inside the NTFS image, returning `.None` if `target_offset` falls inside a sparse run.
+pub fn resolve_runlist_byte_offset(
+    runs: [u8],
+    cluster_size: u32,
+    target_offset: u64,
+) -> Option<u64> fails { NtfsError } {
+    let it: DataRunIter = DataRunIter.new(runs, cluster_size)
+    let cur_voff: u64 = 0u64
+    loop {
+        let .Some(run) = it.next()? else { break }
+        let run_end: u64 = checked_add_u64(cur_voff, run.byte_len)?
+        if target_offset < run_end {
+            if run.is_sparse {
+                return .None
+            }
+            let within: u64 = target_offset - cur_voff
+            let base: u64 = checked_mul_u64(run.lcn, cluster_size.to_u64())?
+            let phys: u64 = checked_add_u64(base, within)?
+            return .Some(phys)
+        }
+        cur_voff = run_end
+    }
+    fail .Truncated { needed: target_offset + 1u64, available: cur_voff }
+}
+
+// ---------------------------------------------------------------------------
+// Data Run Encoder (used by NtfsImageWriter & tests)
+// ---------------------------------------------------------------------------
+
+/// Compute minimum unsigned byte width (`1..=8`) to represent `v > 0`.
+priv fn min_u64_bytes(v: u64) -> u64 {
+    let n: u64 = 1u64
+    let tmp: u64 = v >> 8u64
+    while tmp > 0u64 && n < 8u64 {
+        n += 1u64
+        tmp = tmp >> 8u64
+    }
+    n
+}
+
+/// Compute minimum signed two's-complement byte width (`1..=8`) to represent `v`.
+@overflow(wrap)
+priv fn min_i64_bytes(v: i64) -> u64 {
+    let raw: u64 = v.to_u64()
+    let n: u64 = 1u64
+    while n < 8u64 {
+        let shift: u64 = n * 8u64
+        let trunc: u64 = raw & ((1u64 << shift) - 1u64)
+        let top_bit: u64 = (trunc >> (shift - 1u64)) & 1u64
+        let sign_ext: u64 = if top_bit != 0u64 {
+            trunc | (std.u64.MAX << shift)
+        } else {
+            trunc
+        }
+        if sign_ext == raw {
+            return n
+        }
+        n += 1u64
+    }
+    8u64
+}
+
+/// Append a single NTFS Data Run entry (without trailing `0x00` terminator) to `out`.
+@overflow(wrap)
+pub fn encode_data_run(
+    mut out: Vec<u8>,
+    clusters: u64,
+    lcn_delta: i64,
+    is_sparse: bool,
+) -> () fails { NtfsError } {
+    if clusters == 0u64 {
+        fail .InvalidWriterInput
+    }
+    let len_bytes: u64 = min_u64_bytes(clusters)
+    if is_sparse {
+        out.push(len_bytes.to_u8())
+        let i: u64 = 0u64
+        while i < len_bytes {
+            out.push(((clusters >> (i * 8u64)) & 0xFFu64).to_u8())
+            i += 1u64
+        }
+        return ()
+    }
+    if lcn_delta == 0i64 {
+        fail .InvalidWriterInput
+    }
+    let off_bytes: u64 = min_i64_bytes(lcn_delta)
+    let header: u8 = ((off_bytes << 4u64) | len_bytes).to_u8()
+    out.push(header)
+    let i: u64 = 0u64
+    while i < len_bytes {
+        out.push(((clusters >> (i * 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let raw_delta: u64 = lcn_delta.to_u64()
+    let j: u64 = 0u64
+    while j < off_bytes {
+        out.push(((raw_delta >> (j * 8u64)) & 0xFFu64).to_u8())
+        j += 1u64
+    }
+}

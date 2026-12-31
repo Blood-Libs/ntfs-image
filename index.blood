@@ -1,0 +1,1346 @@
+/// NTFS Directory B-Tree (`$INDEX_ROOT` + `$INDEX_ALLOCATION` `"INDX"` records),
+/// zero-allocation `IndexEntryIter` & `DirBTreeIter`, `lookup_path`, and the main
+/// zero-allocation read-only `NtfsView` over `[u8]`.
+namespace ntfs_image
+
+/// Index Entry flags (`NtfsIndexEntryFlags`).
+pub const INDEX_ENTRY_HAS_SUBNODE: u8 = 0x01u8
+pub const INDEX_ENTRY_LAST_ENTRY: u8 = 0x02u8
+
+/// Index Node header flag (`$INDEX_ROOT` / `"INDX"`): `1` when index has child `"INDX"` blocks.
+pub const INDEX_NODE_HAS_SUBNODES: u8 = 0x01u8
+
+/// Size of the fixed `$INDEX_ROOT` header before `IndexNodeHeader`.
+pub const INDEX_ROOT_HEADER_SIZE: u64 = 16u64
+/// Size of the fixed `"INDX"` record header (`RecordHeader` 16B + `vcn` 8B) before `IndexNodeHeader`.
+pub const INDEX_BLOCK_HEADER_SIZE: u64 = 24u64
+/// Size of the `IndexNodeHeader` (offsets are relative to start of `IndexNodeHeader`).
+pub const INDEX_NODE_HEADER_SIZE: u64 = 16u64
+/// Size of the fixed `IndexEntryHeader`.
+pub const INDEX_ENTRY_HEADER_SIZE: u64 = 16u64
+
+/// Directory filename index attribute name (`"$I30"`).
+priv const DIR_INDEX_NAME: [u8; 4] = [0x24u8, 0x49u8, 0x33u8, 0x30u8]
+
+/// Maximum inline cached `$MFT` data runlist bytes in `NtfsView`.
+priv const MFT_RUNS_INLINE_CAP: u64 = 64u64
+/// Maximum B-tree stack height for zero-alloc `DirBTreeIter`.
+priv const MAX_BTREE_STACK: u64 = 8u64
+
+// ---------------------------------------------------------------------------
+// $INDEX_ROOT & "INDX" Block Headers
+// ---------------------------------------------------------------------------
+
+/// Parsed `$INDEX_ROOT` header (16B root header + 16B `IndexNodeHeader`).
+@derive(Copy, Eq, Show)
+pub struct IndexRootHeader {
+    /// Indexed attribute type (`0x30` = `$FILE_NAME` for directories).
+    pub indexed_attr_type: u32
+    /// Collation rule (`1` = `COLLATION_FILENAME` for directories).
+    pub collation_rule: u32
+    /// Size of each `"INDX"` index allocation block in bytes (e.g., `4096`).
+    pub index_block_size: u32
+    /// Signed clusters-per-index-block byte.
+    pub clusters_per_index_block: i8
+    /// Offset to first `IndexEntry` relative to byte 16 (`IndexNodeHeader` start).
+    pub entries_offset: u32
+    /// Total used size of index node (header + entries) relative to byte 16.
+    pub index_size: u32
+    /// Allocated size of index node relative to byte 16.
+    pub allocated_size: u32
+    /// Node flags (`INDEX_NODE_HAS_SUBNODES = 0x01` => large index with `$INDEX_ALLOCATION`).
+    pub flags: u8
+}
+
+@inline(always)
+pub fn IndexRootHeader.is_large_index(h: IndexRootHeader) -> bool {
+    (h.flags & INDEX_NODE_HAS_SUBNODES) != 0u8
+}
+
+/// Parse an `$INDEX_ROOT` resident attribute payload into its header and entry-list slice.
+pub fn parse_index_root(data: [u8]) -> (IndexRootHeader, [u8]) from { data } fails { NtfsError } {
+    if data.len() < INDEX_ROOT_HEADER_SIZE + INDEX_NODE_HEADER_SIZE {
+        fail .InvalidStructuredValue { attr_type: ATTR_INDEX_ROOT }
+    }
+    let indexed_attr_type: u32 = load_u32_le(data, 0u64)
+    let collation_rule: u32 = load_u32_le(data, 4u64)
+    let index_block_size: u32 = load_u32_le(data, 8u64)
+    let clusters_per_index_block: i8 = data[12u64].to_i8()
+
+    let entries_offset: u32 = load_u32_le(data, 16u64)
+    let index_size: u32 = load_u32_le(data, 20u64)
+    let allocated_size: u32 = load_u32_le(data, 24u64)
+    let flags: u8 = data[28u64]
+
+    let start: u64 = checked_add_u64(INDEX_ROOT_HEADER_SIZE, entries_offset.to_u64())?
+    let end: u64 = checked_add_u64(INDEX_ROOT_HEADER_SIZE, index_size.to_u64())?
+    if start >= data.len() || end > data.len() || start > end {
+        fail .InvalidIndexNode { offset: start }
+    }
+
+    let hdr: IndexRootHeader = IndexRootHeader {
+        indexed_attr_type,
+        collation_rule,
+        index_block_size,
+        clusters_per_index_block,
+        entries_offset,
+        index_size,
+        allocated_size,
+        flags,
+    }
+    (hdr, data[start..end])
+}
+
+/// Parsed `"INDX"` Index Allocation Block header (`24`B record header + `16`B `IndexNodeHeader`).
+@derive(Copy, Eq, Show)
+pub struct IndexBlockHeader {
+    pub usa_offset: u16
+    pub usa_count: u16
+    pub lsn: u64
+    /// Virtual Cluster Number of this `"INDX"` record inside `$INDEX_ALLOCATION`.
+    pub vcn: i64
+    /// Offset to first `IndexEntry` relative to byte 24 (`IndexNodeHeader` start).
+    pub entries_offset: u32
+    /// Total used size of index node relative to byte 24.
+    pub index_size: u32
+    /// Allocated size of index node relative to byte 24.
+    pub allocated_size: u32
+    /// Node flags (`INDEX_NODE_HAS_SUBNODES = 0x01`).
+    pub flags: u8
+}
+
+@inline(always)
+pub fn IndexBlockHeader.has_subnodes(h: IndexBlockHeader) -> bool {
+    (h.flags & INDEX_NODE_HAS_SUBNODES) != 0u8
+}
+
+/// Validate `"INDX"` magic, apply USA fixups in-place on `dst[0..blen]`, and check VCN & bounds.
+priv fn fixup_index_block_in_place(
+    mut dst: [u8],
+    blen: u64,
+    expected_vcn: i64,
+) -> IndexBlockHeader fails { NtfsError } {
+    if blen < INDEX_BLOCK_HEADER_SIZE + INDEX_NODE_HEADER_SIZE || blen > MAX_RECORD_SIZE {
+        fail .InvalidIndexNode { offset: 0u64 }
+    }
+    if dst.len() < blen {
+        fail .BufferTooSmall { needed: blen, available: dst.len() }
+    }
+
+    // Validate "INDX" signature (49 4E 44 58).
+    if dst[0u64] != 0x49u8
+        || dst[1u64] != 0x4Eu8
+        || dst[2u64] != 0x44u8
+        || dst[3u64] != 0x58u8
+    {
+        fail .InvalidRecordMagic { expected_file: false }
+    }
+
+    apply_usa_fixups(mut dst, blen)?
+
+    let usa_offset: u16 = load_u16_le(dst, 4u64)
+    let usa_count: u16 = load_u16_le(dst, 6u64)
+    let lsn: u64 = load_u64_le(dst, 8u64)
+    let vcn: i64 = load_i64_le(dst, 16u64)
+    if vcn != expected_vcn {
+        fail .InvalidIndexVcn { expected: expected_vcn, actual: vcn }
+    }
+
+    let entries_offset: u32 = load_u32_le(dst, 24u64)
+    let index_size: u32 = load_u32_le(dst, 28u64)
+    let allocated_size: u32 = load_u32_le(dst, 32u64)
+    let flags: u8 = dst[36u64]
+
+    let total_alloc: u64 = checked_add_u64(INDEX_BLOCK_HEADER_SIZE, allocated_size.to_u64())?
+    let total_used: u64 = checked_add_u64(INDEX_BLOCK_HEADER_SIZE, index_size.to_u64())?
+    let entries_start: u64 = checked_add_u64(INDEX_BLOCK_HEADER_SIZE, entries_offset.to_u64())?
+    if total_alloc > blen || total_used > total_alloc || entries_start > total_used {
+        fail .InvalidIndexNode { offset: entries_start }
+    }
+
+    IndexBlockHeader {
+        usa_offset,
+        usa_count,
+        lsn,
+        vcn,
+        entries_offset,
+        index_size,
+        allocated_size,
+        flags,
+    }
+}
+
+/// Copy raw `"INDX"` block bytes into `dst`, validate `"INDX"` magic, apply USA fixups in-place
+/// on `dst`, validate sizes and VCN, and return the parsed `IndexBlockHeader` (0 heap allocs).
+pub fn parse_index_block_into(
+    raw_block: [u8],
+    expected_vcn: i64,
+    mut dst: [u8],
+) -> IndexBlockHeader fails { NtfsError } {
+    let blen: u64 = raw_block.len()
+    if blen < INDEX_BLOCK_HEADER_SIZE + INDEX_NODE_HEADER_SIZE || blen > MAX_RECORD_SIZE {
+        fail .InvalidIndexNode { offset: 0u64 }
+    }
+    if dst.len() < blen {
+        fail .BufferTooSmall { needed: blen, available: dst.len() }
+    }
+    copy_bytes_into(mut dst, 0u64, raw_block, 0u64, blen)
+    fixup_index_block_in_place(mut dst, blen, expected_vcn)?
+}
+
+// ---------------------------------------------------------------------------
+// IndexEntryView & IndexEntryIter (Zero-Alloc over a Single Index Node)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single NTFS directory Index Entry inside `$INDEX_ROOT` or `"INDX"`.
+@derive(Copy)
+pub struct IndexEntryView {
+    /// Referenced MFT file record (`record_number` + `sequence_number`).
+    pub file_ref: FileRecordRef
+    /// Total length of this index entry in bytes (`>= 16`).
+    pub entry_len: u16
+    /// Byte length of the embedded key (`$FILE_NAME` bytes; `0` on `LAST_ENTRY`).
+    pub key_len: u16
+    /// Raw flags (`INDEX_ENTRY_HAS_SUBNODE = 0x01`, `INDEX_ENTRY_LAST_ENTRY = 0x02`).
+    pub flags: u8
+    /// `true` if this entry points to a B-tree subnode (`subnode_vcn` valid).
+    pub has_subnode: bool
+    /// `true` if this is the sentinel end entry of this node (no key).
+    pub is_last_entry: bool
+    /// VCN of child `"INDX"` subnode (valid when `has_subnode == true`).
+    pub subnode_vcn: i64
+    /// Zero-copy key slice (embedded `$FILE_NAME` bytes when `!is_last_entry`).
+    pub key_bytes: [u8]
+}
+
+/// Parse the embedded `$FILE_NAME` key from a non-last `IndexEntryView`.
+@inline(always)
+pub fn IndexEntryView.file_name(e: IndexEntryView) -> FileNameAttr from { e } fails { NtfsError } {
+    FileNameAttr.parse(e.key_bytes)?
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over all entries in a single index node slice.
+@derive(Copy)
+pub struct IndexEntryIter {
+    priv entries: [u8]
+    priv offset: u64
+    priv done: bool
+}
+
+/// Construct an `IndexEntryIter` over an entries slice (from `$INDEX_ROOT` or fixed-up `"INDX"`).
+@inline(always)
+pub fn IndexEntryIter.new(entries: [u8]) -> IndexEntryIter from { entries } {
+    IndexEntryIter {
+        entries,
+        offset: 0u64,
+        done: false,
+    }
+}
+
+/// Parse a single `IndexEntryView` at byte offset `off` inside `entries`.
+pub fn parse_index_entry_at(entries: [u8], off: u64) -> IndexEntryView from { entries } fails { NtfsError } {
+    if off + INDEX_ENTRY_HEADER_SIZE > entries.len() {
+        fail .InvalidIndexEntry { offset: off }
+    }
+    let file_ref: FileRecordRef = FileRecordRef.parse(entries, off)
+    let entry_len: u16 = load_u16_le(entries, off + 8u64)
+    let key_len: u16 = load_u16_le(entries, off + 10u64)
+    let flags: u8 = entries[off + 12u64]
+
+    let elen: u64 = entry_len.to_u64()
+    if elen < INDEX_ENTRY_HEADER_SIZE || off + elen > entries.len() {
+        fail .InvalidIndexEntry { offset: off }
+    }
+
+    let has_subnode: bool = (flags & INDEX_ENTRY_HAS_SUBNODE) != 0u8
+    let is_last_entry: bool = (flags & INDEX_ENTRY_LAST_ENTRY) != 0u8
+
+    let key_bytes: [u8] = if is_last_entry || key_len == 0u16 {
+        entries[off..off]
+    } else {
+        let klen: u64 = key_len.to_u64()
+        if INDEX_ENTRY_HEADER_SIZE + klen > elen {
+            fail .InvalidIndexEntry { offset: off }
+        }
+        entries[off + INDEX_ENTRY_HEADER_SIZE..off + INDEX_ENTRY_HEADER_SIZE + klen]
+    }
+
+    let subnode_vcn: i64 = if has_subnode {
+        if elen < INDEX_ENTRY_HEADER_SIZE + 8u64 {
+            fail .InvalidIndexEntry { offset: off }
+        }
+        let vcn_off: u64 = off + elen - 8u64
+        load_i64_le(entries, vcn_off)
+    } else {
+        0i64
+    }
+
+    IndexEntryView {
+        file_ref,
+        entry_len,
+        key_len,
+        flags,
+        has_subnode,
+        is_last_entry,
+        subnode_vcn,
+        key_bytes,
+    }
+}
+
+/// Yield the next `IndexEntryView` (including the `LAST_ENTRY` sentinel, after which iteration stops).
+pub fn IndexEntryIter.next(mut it: IndexEntryIter) -> Option<IndexEntryView> fails { NtfsError } {
+    if it.done || it.offset >= it.entries.len() {
+        it.done = true
+        return .None
+    }
+    let e: IndexEntryView = parse_index_entry_at(it.entries, it.offset)?
+    if e.is_last_entry {
+        it.done = true
+    } else {
+        it.offset += e.entry_len.to_u64()
+    }
+    .Some(e)
+}
+
+// ---------------------------------------------------------------------------
+// Directory Index Descriptor extracted from a Fixed-Up Directory MFT Record
+// ---------------------------------------------------------------------------
+
+/// Borrowed `$INDEX_ROOT` and optional `$INDEX_ALLOCATION` slices from a fixed-up directory record.
+@derive(Copy)
+pub struct DirIndexView {
+    pub root_header: IndexRootHeader
+    pub root_entries: [u8]
+    pub has_allocation: bool
+    pub alloc_runs: [u8]
+    pub alloc_data_size: u64
+}
+
+/// Extract `$INDEX_ROOT` (`"$I30"`) and optional `$INDEX_ALLOCATION` (`"$I30"`) from a fixed-up
+/// directory MFT record buffer (0 heap allocations).
+pub fn find_dir_index(rec_buf: [u8], header: MftRecordHeader) -> DirIndexView from { rec_buf } fails { NtfsError } {
+    if !header.is_directory() {
+        fail .NotADirectory
+    }
+    let end: u64 = header.used_size.to_u64()
+    let off: u64 = header.first_attr_offset.to_u64()
+    if end > rec_buf.len() || off > end {
+        fail .InvalidRecordSizes {
+            used: header.used_size,
+            allocated: header.allocated_size,
+            record_size: rec_buf.len().to_u32(),
+        }
+    }
+    let found_root: bool = false
+    let root_header: IndexRootHeader = IndexRootHeader {
+        indexed_attr_type: 0u32,
+        collation_rule: 0u32,
+        index_block_size: 0u32,
+        clusters_per_index_block: 0i8,
+        entries_offset: 0u32,
+        index_size: 0u32,
+        allocated_size: 0u32,
+        flags: 0u8,
+    }
+    let root_entries: [u8] = rec_buf[0u64..0u64]
+    let has_allocation: bool = false
+    let alloc_runs: [u8] = rec_buf[0u64..0u64]
+    let alloc_data_size: u64 = 0u64
+
+    loop {
+        let .Some((attr, next_off)) = parse_attribute_at(rec_buf, off, end)? else { break }
+        off = next_off
+        if attr.attr_type_raw == ATTR_INDEX_ROOT && attr.name_eq_utf8(DIR_INDEX_NAME) {
+            if !attr.is_resident() {
+                fail .UnexpectedResidency { attr_type: ATTR_INDEX_ROOT }
+            }
+            let (rh, re): (IndexRootHeader, [u8]) = parse_index_root(attr.resident_data)?
+            root_header = rh
+            root_entries = re
+            found_root = true
+        } else if attr.attr_type_raw == ATTR_INDEX_ALLOCATION && attr.name_eq_utf8(DIR_INDEX_NAME) {
+            if attr.is_resident() {
+                fail .UnexpectedResidency { attr_type: ATTR_INDEX_ALLOCATION }
+            }
+            has_allocation = true
+            alloc_runs = attr.data_runs_raw
+            alloc_data_size = attr.data_size
+        }
+    }
+
+    if !found_root {
+        fail .AttributeNotFound { attr_type: ATTR_INDEX_ROOT }
+    }
+    if root_header.is_large_index() && !has_allocation {
+        fail .MissingIndexAllocation
+    }
+
+    DirIndexView {
+        root_header,
+        root_entries,
+        has_allocation,
+        alloc_runs,
+        alloc_data_size,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NtfsView (Zero-Allocation Read-Only NTFS Image Reader)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` read-only view over an in-memory Microsoft NTFS image `[u8]`.
+@derive(Copy)
+pub struct NtfsView {
+    /// Parsed and validated Volume Boot Record / BPB.
+    pub boot: BootSector
+    /// Resource limits for LZNT1 decompression and B-tree / path traversal.
+    pub limits: NtfsLimits
+    /// Total logical size of the `$MFT` `$DATA` stream in bytes.
+    pub mft_data_size: u64
+    priv image: [u8]
+    /// Cached `$MFT` `$DATA` runlist bytes (zero-alloc fast path for `read_mft_record_into`).
+    priv mft_runs: [u8; 64]
+    priv mft_runs_len: u8
+    priv mft_runs_overflow: bool
+}
+
+/// Parse and validate an NTFS image with default `NtfsLimits` and **0 heap allocations**.
+///
+/// Validates the Boot Sector (OEM `"NTFS    "`, `0x55 0xAA`, BPB geometry) and `$MFT` record 0
+/// (`"FILE"` magic, USA fixups, and `$DATA` runlist).
+pub fn NtfsView.parse(image: [u8]) -> NtfsView from { image } fails { NtfsError } {
+    NtfsView.parse_with_limits(image, NtfsLimits.default_limits())?
+}
+
+/// Parse and validate an NTFS image with explicit `NtfsLimits` and **0 heap allocations**.
+pub fn NtfsView.parse_with_limits(
+    image: [u8],
+    limits: NtfsLimits,
+) -> NtfsView from { image } fails { NtfsError } {
+    let boot: BootSector = BootSector.parse(image)?
+    let rec_size: u64 = boot.file_record_size.to_u64()
+    if rec_size < MFT_HEADER_MIN_SIZE || rec_size > MAX_RECORD_SIZE {
+        fail .InvalidRecordSize { raw: boot.clusters_per_file_record_raw }
+    }
+    let mft_end: u64 = checked_add_u64(boot.mft_offset, rec_size)?
+    if mft_end > image.len() {
+        fail .Truncated { needed: mft_end, available: image.len() }
+    }
+
+    // Parse & USA-fixup $MFT record 0 in a stack buffer to locate its $DATA runlist.
+    let rec0_buf: [u8; 4096] = [0u8; 4096]
+    let rec0_hdr: MftRecordHeader = parse_mft_record_into(
+        image[boot.mft_offset..mft_end],
+        MFT_RECORD_MFT,
+        mut rec0_buf,
+    )?
+
+    let it: AttributeIter = AttributeIter.new(rec0_buf[0u64..rec_size], rec0_hdr)?
+    let found_data: bool = false
+    let mft_data_size: u64 = 0u64
+    let mft_runs: [u8; 64] = [0u8; 64]
+    let mft_runs_len: u8 = 0u8
+    let mft_runs_overflow: bool = false
+
+    loop {
+        let .Some(attr) = it.next()? else { break }
+        if attr.attr_type_raw == ATTR_DATA && attr.name_is_empty() {
+            if attr.is_resident() {
+                fail .UnexpectedResidency { attr_type: ATTR_DATA }
+            }
+            found_data = true
+            mft_data_size = attr.data_size
+            let rlen: u64 = attr.data_runs_raw.len()
+            if rlen <= MFT_RUNS_INLINE_CAP {
+                copy_bytes_into(mut mft_runs, 0u64, attr.data_runs_raw, 0u64, rlen)
+                mft_runs_len = rlen.to_u8()
+            } else {
+                mft_runs_overflow = true
+            }
+            break
+        }
+    }
+    if !found_data {
+        fail .AttributeNotFound { attr_type: ATTR_DATA }
+    }
+
+    NtfsView {
+        boot,
+        limits,
+        mft_data_size,
+        image,
+        mft_runs,
+        mft_runs_len,
+        mft_runs_overflow,
+    }
+}
+
+/// Raw backing NTFS image slice.
+@inline(always)
+pub fn NtfsView.raw_bytes(v: NtfsView) -> [u8] from { v } {
+    v.image
+}
+
+/// Resolve the byte offset of MFT record `record_number` via `$MFT`'s `$DATA` runlist.
+priv fn NtfsView.mft_record_phys_offset(v: NtfsView, record_number: u64) -> u64 fails { NtfsError } {
+    let rec_size: u64 = v.boot.file_record_size.to_u64()
+    if record_number == 0u64 {
+        return v.boot.mft_offset
+    }
+    let byte_off: u64 = checked_mul_u64(record_number, rec_size)?
+    let byte_end: u64 = checked_add_u64(byte_off, rec_size)?
+    if byte_end > v.mft_data_size {
+        fail .MftRecordOutOfBounds { record_number }
+    }
+
+    let phys_opt: Option<u64> = if !v.mft_runs_overflow {
+        resolve_runlist_byte_offset(
+            v.mft_runs[0u64..v.mft_runs_len.to_u64()],
+            v.boot.cluster_size,
+            byte_off,
+        )?
+    } else {
+        // Fallback for heavily fragmented $MFT runlists > 64 bytes.
+        let rec0_buf: [u8; 4096] = [0u8; 4096]
+        let rec0_hdr: MftRecordHeader = parse_mft_record_into(
+            v.image[v.boot.mft_offset..v.boot.mft_offset + rec_size],
+            MFT_RECORD_MFT,
+            mut rec0_buf,
+        )?
+        let it: AttributeIter = AttributeIter.new(rec0_buf[0u64..rec_size], rec0_hdr)?
+        let found: Option<u64> = .None
+        loop {
+            let .Some(attr) = it.next()? else { break }
+            if attr.attr_type_raw == ATTR_DATA && attr.name_is_empty() && !attr.is_resident() {
+                found = resolve_runlist_byte_offset(attr.data_runs_raw, v.boot.cluster_size, byte_off)?
+                break
+            }
+        }
+        found
+    }
+
+    let .Some(phys) = phys_opt else {
+        fail .MftRecordOutOfBounds { record_number }
+    }
+    let phys_end: u64 = checked_add_u64(phys, rec_size)?
+    if phys_end > v.image.len() {
+        fail .Truncated { needed: phys_end, available: v.image.len() }
+    }
+    phys
+}
+
+/// Read, validate `"FILE"`, and USA-fixup MFT record `record_number` into caller buffer `dst`
+/// (`dst.len() >= boot.file_record_size`) with **0 heap allocations**.
+pub fn NtfsView.read_mft_record_into(
+    v: NtfsView,
+    record_number: u64,
+    mut dst: [u8],
+) -> MftRecordHeader fails { NtfsError } {
+    let rec_size: u64 = v.boot.file_record_size.to_u64()
+    if dst.len() < rec_size {
+        fail .BufferTooSmall { needed: rec_size, available: dst.len() }
+    }
+    let phys: u64 = v.mft_record_phys_offset(record_number)?
+    parse_mft_record_into(v.image[phys..phys + rec_size], record_number, mut dst)?
+}
+
+/// Read and USA-fixup MFT record `record_number` into a stack-allocated `MftRecordBuf` (0 heap allocs).
+pub fn NtfsView.read_mft_record(v: NtfsView, record_number: u64) -> MftRecordBuf fails { NtfsError } {
+    let rec_size: u64 = v.boot.file_record_size.to_u64()
+    let phys: u64 = v.mft_record_phys_offset(record_number)?
+    MftRecordBuf.parse(v.image[phys..phys + rec_size], record_number)?
+}
+
+/// Read `$STANDARD_INFORMATION` from a fixed-up MFT record slice.
+pub fn read_standard_info(rec_buf: [u8], header: MftRecordHeader) -> StandardInformation fails { NtfsError } {
+    let it: AttributeIter = AttributeIter.new(rec_buf, header)?
+    loop {
+        let .Some(attr) = it.next()? else { break }
+        if attr.attr_type_raw == ATTR_STANDARD_INFORMATION {
+            if !attr.is_resident() {
+                fail .UnexpectedResidency { attr_type: ATTR_STANDARD_INFORMATION }
+            }
+            return StandardInformation.parse(attr.resident_data)?
+        }
+    }
+    fail .AttributeNotFound { attr_type: ATTR_STANDARD_INFORMATION }
+}
+
+/// Find the unnamed `$DATA` attribute on a fixed-up MFT record slice (returns `.None` if absent).
+pub fn find_unnamed_data_attr(
+    rec_buf: [u8],
+    header: MftRecordHeader,
+) -> Option<AttributeView> from { rec_buf } fails { NtfsError } {
+    let end: u64 = header.used_size.to_u64()
+    let off: u64 = header.first_attr_offset.to_u64()
+    if end > rec_buf.len() || off > end {
+        fail .InvalidRecordSizes {
+            used: header.used_size,
+            allocated: header.allocated_size,
+            record_size: rec_buf.len().to_u32(),
+        }
+    }
+    loop {
+        let .Some((attr, next_off)) = parse_attribute_at(rec_buf, off, end)? else { break }
+        off = next_off
+        if attr.attr_type_raw == ATTR_DATA && attr.name_is_empty() {
+            return .Some(attr)
+        }
+    }
+    .None
+}
+
+/// Read `$VOLUME_INFORMATION` from `$Volume` (MFT record 3) with **0 heap allocations**.
+pub fn NtfsView.read_volume_info(v: NtfsView) -> VolumeInformationAttr fails { NtfsError } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let hdr: MftRecordHeader = v.read_mft_record_into(MFT_RECORD_VOLUME, mut buf)?
+    let it: AttributeIter = AttributeIter.new(buf[0u64..v.boot.file_record_size.to_u64()], hdr)?
+    loop {
+        let .Some(attr) = it.next()? else { break }
+        if attr.attr_type_raw == ATTR_VOLUME_INFORMATION {
+            if !attr.is_resident() {
+                fail .UnexpectedResidency { attr_type: ATTR_VOLUME_INFORMATION }
+            }
+            return VolumeInformationAttr.parse(attr.resident_data)?
+        }
+    }
+    fail .AttributeNotFound { attr_type: ATTR_VOLUME_INFORMATION }
+}
+
+/// Read `$VOLUME_NAME` from `$Volume` (MFT record 3) as UTF-8 into `dst` (0 heap allocations).
+/// Returns `.None` if `$Volume` has no `$VOLUME_NAME` attribute.
+pub fn NtfsView.read_volume_name_into(v: NtfsView, mut dst: [u8]) -> Option<u64> fails { NtfsError } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let hdr: MftRecordHeader = v.read_mft_record_into(MFT_RECORD_VOLUME, mut buf)?
+    let it: AttributeIter = AttributeIter.new(buf[0u64..v.boot.file_record_size.to_u64()], hdr)?
+    loop {
+        let .Some(attr) = it.next()? else { break }
+        if attr.attr_type_raw == ATTR_VOLUME_NAME {
+            if !attr.is_resident() {
+                fail .UnexpectedResidency { attr_type: ATTR_VOLUME_NAME }
+            }
+            let vn: VolumeNameAttr = VolumeNameAttr.parse(attr.resident_data)?
+            let n: u64 = vn.name_utf8_into(mut dst)?
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Non-Resident Stream & File Content Reading (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Stream bytes `[offset..]` from a non-resident runlist (up to `min(out.len(), data_size - offset)`)
+/// directly into `out`, zero-filling sparse runs and validating image bounds (0 heap allocations).
+pub fn NtfsView.read_non_resident_range_into(
+    v: NtfsView,
+    runs: [u8],
+    data_size: u64,
+    offset: u64,
+    mut out: [u8],
+) -> u64 fails { NtfsError } {
+    if offset >= data_size || out.len() == 0u64 {
+        return 0u64
+    }
+    let rem_file: u64 = data_size - offset
+    let to_read: u64 = if out.len() < rem_file { out.len() } else { rem_file }
+    let want_end: u64 = checked_add_u64(offset, to_read)?
+
+    let cs: u64 = v.boot.cluster_size.to_u64()
+    let it: DataRunIter = DataRunIter.new(runs, v.boot.cluster_size)
+    let cur_voff: u64 = 0u64
+    let written: u64 = 0u64
+
+    loop {
+        let .Some(run) = it.next()? else { break }
+        let run_end: u64 = checked_add_u64(cur_voff, run.byte_len)?
+        if run_end <= offset {
+            cur_voff = run_end
+            continue
+        }
+        if cur_voff >= want_end {
+            break
+        }
+
+        let seg_start: u64 = if offset > cur_voff { offset } else { cur_voff }
+        let seg_end: u64 = if want_end < run_end { want_end } else { run_end }
+        let seg_len: u64 = seg_end - seg_start
+        let dst_off: u64 = seg_start - offset
+
+        if run.is_sparse {
+            fill_bytes_zero(mut out, dst_off, seg_len)
+        } else {
+            let within: u64 = seg_start - cur_voff
+            let phys_base: u64 = checked_mul_u64(run.lcn, cs)?
+            let phys_start: u64 = checked_add_u64(phys_base, within)?
+            let phys_end: u64 = checked_add_u64(phys_start, seg_len)?
+            if phys_end > v.image.len() {
+                fail .Truncated { needed: phys_end, available: v.image.len() }
+            }
+            copy_bytes_into(mut out, dst_off, v.image, phys_start, seg_len)
+        }
+
+        written += seg_len
+        cur_voff = run_end
+        if written == to_read {
+            break
+        }
+    }
+
+    // If initialized/runlist data ended before `want_end`, zero-fill trailing unallocated tail.
+    if written < to_read {
+        fill_bytes_zero(mut out, written, to_read - written)
+        written = to_read
+    }
+    written
+}
+
+/// Read a range `[offset..]` from an `AttributeView` (resident or non-resident uncompressed/sparse)
+/// into `out` with **0 heap allocations**. Returns bytes written.
+pub fn NtfsView.read_attr_range_into(
+    v: NtfsView,
+    attr: AttributeView,
+    offset: u64,
+    mut out: [u8],
+) -> u64 fails { NtfsError } {
+    if attr.is_encrypted() {
+        fail .UnsupportedStreamFlags { flags: attr.flags }
+    }
+    if attr.is_resident() {
+        let sz: u64 = attr.resident_data.len()
+        if offset >= sz || out.len() == 0u64 {
+            return 0u64
+        }
+        let rem: u64 = sz - offset
+        let n: u64 = if out.len() < rem { out.len() } else { rem }
+        copy_bytes_into(mut out, 0u64, attr.resident_data, offset, n)
+        return n
+    }
+    if attr.is_compressed() {
+        fail .UnsupportedStreamFlags { flags: attr.flags }
+    }
+    v.read_non_resident_range_into(attr.data_runs_raw, attr.data_size, offset, mut out)?
+}
+
+/// Read the entire unnamed `$DATA` stream of `record_number` into `out` with **0 heap allocations**.
+/// Supports resident, non-resident multi-run, sparse runs, and NTFS LZNT1-compressed streams.
+pub fn NtfsView.read_file_into(
+    v: NtfsView,
+    record_number: u64,
+    mut out: [u8],
+) -> u64 fails { NtfsError } {
+    let rec_buf: [u8; 4096] = [0u8; 4096]
+    let hdr: MftRecordHeader = v.read_mft_record_into(record_number, mut rec_buf)?
+    if hdr.is_directory() {
+        fail .IsADirectory
+    }
+    let rec_slice: [u8] = rec_buf[0u64..v.boot.file_record_size.to_u64()]
+    let .Some(attr) = find_unnamed_data_attr(rec_slice, hdr)? else {
+        return 0u64
+    }
+    if attr.is_encrypted() {
+        fail .UnsupportedStreamFlags { flags: attr.flags }
+    }
+    let sz: u64 = attr.value_size()
+    if sz > out.len() {
+        fail .BufferTooSmall { needed: sz, available: out.len() }
+    }
+    if attr.is_resident() {
+        copy_bytes_into(mut out, 0u64, attr.resident_data, 0u64, sz)
+        return sz
+    }
+    if !attr.is_compressed() {
+        return v.read_non_resident_range_into(attr.data_runs_raw, sz, 0u64, mut out[0u64..sz])?
+    }
+
+    // NTFS LZNT1 compressed non-resident $DATA stream: each compression unit (typically 16 clusters)
+    // is encoded as physical run(s) followed by a sparse padding run, or full raw clusters.
+    if sz > v.limits.max_decompressed_bytes {
+        fail .DecompressedLimitExceeded { limit: v.limits.max_decompressed_bytes }
+    }
+    let cu_clusters: u64 = if attr.compression_unit > 0u8 && attr.compression_unit <= 12u8 {
+        1u64 << attr.compression_unit.to_u64()
+    } else {
+        16u64
+    }
+    let cs: u64 = v.boot.cluster_size.to_u64()
+    let cu_bytes: u64 = checked_mul_u64(cu_clusters, cs)?
+    let comp_buf: [u8; 65536] = [0u8; 65536]
+    if cu_bytes > 65536u64 {
+        fail .UnsupportedStreamFlags { flags: attr.flags }
+    }
+
+    let it: DataRunIter = DataRunIter.new(attr.data_runs_raw, v.boot.cluster_size)
+    let out_pos: u64 = 0u64
+    let cu_filled_clusters: u64 = 0u64
+    let cu_raw_bytes: u64 = 0u64
+
+    loop {
+        let .Some(run) = it.next()? else { break }
+        if out_pos >= sz {
+            break
+        }
+        if !run.is_sparse {
+            let phys_base: u64 = checked_mul_u64(run.lcn, cs)?
+            let phys_end: u64 = checked_add_u64(phys_base, run.byte_len)?
+            if phys_end > v.image.len() {
+                fail .Truncated { needed: phys_end, available: v.image.len() }
+            }
+            if cu_filled_clusters == 0u64 && run.clusters >= cu_clusters {
+                // Uncompressed full compression unit(s).
+                let full_units: u64 = run.clusters / cu_clusters
+                let full_bytes: u64 = full_units * cu_bytes
+                let take: u64 = if sz - out_pos < full_bytes { sz - out_pos } else { full_bytes }
+                copy_bytes_into(mut out, out_pos, v.image, phys_base, take)
+                out_pos += take
+
+                let rem_clusters: u64 = run.clusters % cu_clusters
+                if rem_clusters > 0u64 && out_pos < sz {
+                    let rem_bytes: u64 = rem_clusters * cs
+                    copy_bytes_into(mut comp_buf, 0u64, v.image, phys_base + full_bytes, rem_bytes)
+                    cu_filled_clusters = rem_clusters
+                    cu_raw_bytes = rem_bytes
+                }
+            } else {
+                if cu_raw_bytes + run.byte_len > cu_bytes {
+                    fail .Lznt1CorruptChunk { offset: out_pos }
+                }
+                copy_bytes_into(mut comp_buf, cu_raw_bytes, v.image, phys_base, run.byte_len)
+                cu_filled_clusters += run.clusters
+                cu_raw_bytes += run.byte_len
+                if cu_filled_clusters == cu_clusters {
+                    let take: u64 = if sz - out_pos < cu_bytes { sz - out_pos } else { cu_bytes }
+                    copy_bytes_into(mut out, out_pos, comp_buf, 0u64, take)
+                    out_pos += take
+                    cu_filled_clusters = 0u64
+                    cu_raw_bytes = 0u64
+                }
+            }
+        } else {
+            // Sparse run: either finishes a compressed unit or represents all-zero sparse unit(s).
+            if cu_filled_clusters > 0u64 {
+                let rem_out: u64 = sz - out_pos
+                let unit_cap: u64 = if rem_out < cu_bytes { rem_out } else { cu_bytes }
+                let dec_n: u64 = lznt1_decompress_into(
+                    comp_buf[0u64..cu_raw_bytes],
+                    mut out[out_pos..out_pos + unit_cap],
+                    v.limits,
+                )?
+                if dec_n < unit_cap {
+                    fill_bytes_zero(mut out, out_pos + dec_n, unit_cap - dec_n)
+                }
+                out_pos += unit_cap
+                cu_filled_clusters = 0u64
+                cu_raw_bytes = 0u64
+            } else {
+                let take: u64 = if sz - out_pos < run.byte_len { sz - out_pos } else { run.byte_len }
+                fill_bytes_zero(mut out, out_pos, take)
+                out_pos += take
+            }
+        }
+    }
+
+    // Flush any trailing compressed unit not followed by an explicit sparse tail run.
+    if cu_filled_clusters > 0u64 && out_pos < sz {
+        let unit_cap: u64 = sz - out_pos
+        let dec_n: u64 = lznt1_decompress_into(
+            comp_buf[0u64..cu_raw_bytes],
+            mut out[out_pos..out_pos + unit_cap],
+            v.limits,
+        )?
+        if dec_n < unit_cap {
+            fill_bytes_zero(mut out, out_pos + dec_n, unit_cap - dec_n)
+        }
+        out_pos += unit_cap
+    }
+
+    if out_pos < sz {
+        fill_bytes_zero(mut out, out_pos, sz - out_pos)
+    }
+    sz
+}
+
+/// Convenience allocating file reader for `record_number`.
+pub fn NtfsView.read_file(v: NtfsView, record_number: u64) -> Vec<u8> fails { NtfsError } {
+    let rec_buf: [u8; 4096] = [0u8; 4096]
+    let hdr: MftRecordHeader = v.read_mft_record_into(record_number, mut rec_buf)?
+    if hdr.is_directory() {
+        fail .IsADirectory
+    }
+    let rec_slice: [u8] = rec_buf[0u64..v.boot.file_record_size.to_u64()]
+    let .Some(attr) = find_unnamed_data_attr(rec_slice, hdr)? else {
+        return []
+    }
+    let sz: u64 = attr.value_size()
+    if sz > v.limits.max_decompressed_bytes {
+        fail .DecompressedLimitExceeded { limit: v.limits.max_decompressed_bytes }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(sz)
+    let out: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    let _ = v.read_file_into(record_number, mut out.items.slice_mut(0u64, sz))?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Index Allocation ("INDX") Block Reading & B-Tree Directory Traversal
+// ---------------------------------------------------------------------------
+
+/// Read, validate `"INDX"`, and USA-fixup an `$INDEX_ALLOCATION` block at `target_vcn` into
+/// `dst[0..index_block_size]` with **0 heap allocations**.
+pub fn NtfsView.read_index_block_into(
+    v: NtfsView,
+    alloc_runs: [u8],
+    alloc_data_size: u64,
+    index_block_size: u32,
+    target_vcn: i64,
+    mut dst: [u8],
+) -> IndexBlockHeader fails { NtfsError } {
+    if target_vcn < 0i64 {
+        fail .InvalidIndexVcn { expected: target_vcn, actual: -1i64 }
+    }
+    let blen: u64 = index_block_size.to_u64()
+    if blen < INDEX_BLOCK_HEADER_SIZE + INDEX_NODE_HEADER_SIZE || blen > MAX_RECORD_SIZE {
+        fail .InvalidIndexNode { offset: 0u64 }
+    }
+    if dst.len() < blen {
+        fail .BufferTooSmall { needed: blen, available: dst.len() }
+    }
+    let byte_off: u64 = checked_mul_u64(target_vcn.to_u64(), v.boot.cluster_size.to_u64())?
+    let byte_end: u64 = checked_add_u64(byte_off, blen)?
+    if byte_end > alloc_data_size {
+        fail .InvalidIndexVcn { expected: target_vcn, actual: -1i64 }
+    }
+
+    // Read block bytes directly into `dst[0..blen]` (handles non-contiguous runs seamlessly),
+    // then validate "INDX" + USA fixups in-place with zero extra stack copy.
+    let nread: u64 = v.read_non_resident_range_into(
+        alloc_runs,
+        alloc_data_size,
+        byte_off,
+        mut dst[0u64..blen],
+    )?
+    if nread != blen {
+        fail .Truncated { needed: blen, available: nread }
+    }
+    fixup_index_block_in_place(mut dst, blen, target_vcn)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation In-Order B-Tree Directory Iterator (DirBTreeIter)
+// ---------------------------------------------------------------------------
+
+/// Owned zero-allocation snapshot of a directory entry returned by `DirBTreeIter.next`.
+///
+/// Copies only the compact metadata + fixed UTF-16LE filename bytes (`<= 510` B) so the iterator
+/// can reuse a single caller-supplied 4096B `"INDX"` fixup buffer across the entire B-tree with
+/// **0 heap allocations**.
+@derive(Copy)
+pub struct DirEntryItem {
+    pub file_ref: FileRecordRef
+    pub parent_ref: FileRecordRef
+    pub data_size: u64
+    pub allocated_size: u64
+    pub flags: u32
+    pub file_namespace: FileNamespace
+    pub name_byte_len: u16
+    pub name_utf16le: [u8; 510]
+}
+
+@inline(always)
+pub fn DirEntryItem.is_directory(e: DirEntryItem) -> bool {
+    (e.flags & FILE_ATTR_DIRECTORY) != 0u32
+}
+
+/// Zero-allocation decode of the entry's UTF-16LE name into `dst` as UTF-8.
+@inline(always)
+pub fn DirEntryItem.name_utf8_into(e: DirEntryItem, mut dst: [u8]) -> u64 fails { NtfsError } {
+    utf16le_to_utf8_into(e.name_utf16le[0u64..e.name_byte_len.to_u64()], mut dst)?
+}
+
+priv fn make_dir_entry_item(file_ref: FileRecordRef, fn_attr: FileNameAttr) -> DirEntryItem {
+    let name_buf: [u8; 510] = [0u8; 510]
+    let nlen: u64 = fn_attr.name_utf16le.len()
+    let copy_len: u64 = if nlen > 510u64 { 510u64 } else { nlen }
+    copy_bytes_into(mut name_buf, 0u64, fn_attr.name_utf16le, 0u64, copy_len)
+    DirEntryItem {
+        file_ref,
+        parent_ref: fn_attr.parent_ref,
+        data_size: fn_attr.data_size,
+        allocated_size: fn_attr.allocated_size,
+        flags: fn_attr.flags,
+        file_namespace: fn_attr.file_namespace,
+        name_byte_len: copy_len.to_u16(),
+        name_utf16le: name_buf,
+    }
+}
+
+/// Zero-allocation in-order B-tree iterator over all entries in an NTFS directory (`$INDEX_ROOT`
+/// and all `$INDEX_ALLOCATION` `"INDX"` subnodes), matching upstream `ntfs::NtfsIndexEntries`
+/// traversal order identically.
+@derive(Copy)
+pub struct DirBTreeIter {
+    priv view: NtfsView
+    priv dir_index: DirIndexView
+    /// B-tree level stack: `-1` denotes `$INDEX_ROOT`; `>= 0` denotes an `"INDX"` VCN.
+    priv stack_vcn: [i64; 8]
+    /// Next entry byte offset (relative to node's `entries_slice`) at each stack level.
+    priv stack_off: [u32; 8]
+    /// Saved entry offset to yield after child subnode completes (`0xFFFF_FFFF` if none).
+    priv stack_follow: [u32; 8]
+    /// Whether this stack level has already reached its `LAST_ENTRY`.
+    priv stack_ended: [bool; 8]
+    /// Current stack depth (`0` = exhausted, `1..=8` = active).
+    priv depth: u32
+    /// Cached `"INDX"` VCN currently fixed-up inside the caller's `node_buf` (`-1` if none).
+    priv cached_vcn: i64
+    priv cached_entries_start: u32
+    priv cached_entries_end: u32
+    priv visited: u64
+}
+
+/// Construct a zero-allocation `DirBTreeIter` for a directory whose `DirIndexView` was extracted
+/// from its fixed-up MFT record.
+pub fn DirBTreeIter.new(view: NtfsView, dir_index: DirIndexView) -> DirBTreeIter from { view, dir_index } {
+    let stack_vcn: [i64; 8] = [-1i64; 8]
+    let stack_off: [u32; 8] = [0u32; 8]
+    let stack_follow: [u32; 8] = [0xFFFF_FFFFu32; 8]
+    let stack_ended: [bool; 8] = [false; 8]
+    DirBTreeIter {
+        view,
+        dir_index,
+        stack_vcn,
+        stack_off,
+        stack_follow,
+        stack_ended,
+        depth: 1u32,
+        cached_vcn: -1i64,
+        cached_entries_start: 0u32,
+        cached_entries_end: 0u32,
+        visited: 0u64,
+    }
+}
+
+/// Ensure `"INDX"` block `vcn` is loaded and USA-fixed-up in `node_buf`, returning its
+/// `(entries_start, entries_end)` bounds inside `node_buf`.
+priv fn DirBTreeIter.ensure_indx_loaded(
+    mut it: DirBTreeIter,
+    vcn: i64,
+    mut node_buf: [u8],
+) -> (u64, u64) fails { NtfsError } {
+    if it.cached_vcn == vcn {
+        return (it.cached_entries_start.to_u64(), it.cached_entries_end.to_u64())
+    }
+    let bh: IndexBlockHeader = it.view.read_index_block_into(
+        it.dir_index.alloc_runs,
+        it.dir_index.alloc_data_size,
+        it.dir_index.root_header.index_block_size,
+        vcn,
+        mut node_buf,
+    )?
+    let estart: u32 = INDEX_BLOCK_HEADER_SIZE.to_u32() + bh.entries_offset
+    let eend: u32 = INDEX_BLOCK_HEADER_SIZE.to_u32() + bh.index_size
+    it.cached_vcn = vcn
+    it.cached_entries_start = estart
+    it.cached_entries_end = eend
+    (estart.to_u64(), eend.to_u64())
+}
+
+/// Advance the B-tree iterator in exact in-order sequence using caller-provided scratch `node_buf`
+/// (`node_buf.len() >= index_block_size`, e.g., `[u8; 4096]`), with **0 heap allocations**.
+pub fn DirBTreeIter.next(
+    mut it: DirBTreeIter,
+    mut node_buf: [u8],
+) -> Option<DirEntryItem> fails { NtfsError } {
+    loop {
+        if it.depth == 0u32 {
+            return .None
+        }
+        let lvl: u64 = (it.depth - 1u32).to_u64()
+        let cur_vcn: i64 = it.stack_vcn[lvl]
+
+        // Load active node entries slice.
+        let (es, ee): (u64, u64) = if cur_vcn < 0i64 {
+            (0u64, it.dir_index.root_entries.len())
+        } else {
+            it.ensure_indx_loaded(cur_vcn, mut node_buf)?
+        }
+
+        let off: u64 = it.stack_off[lvl].to_u64()
+        let node_len: u64 = ee - es
+
+        if it.stack_ended[lvl] || off >= node_len {
+            // Current node exhausted: pop up to parent level.
+            it.depth -= 1u32
+            if it.depth == 0u32 {
+                return .None
+            }
+            let plvl: u64 = (it.depth - 1u32).to_u64()
+            let follow: u32 = it.stack_follow[plvl]
+            it.stack_follow[plvl] = 0xFFFF_FFFFu32
+            if follow != 0xFFFF_FFFFu32 {
+                let pvcn: i64 = it.stack_vcn[plvl]
+                let entry: IndexEntryView = if pvcn < 0i64 {
+                    parse_index_entry_at(it.dir_index.root_entries, follow.to_u64())?
+                } else {
+                    let (pes, pee): (u64, u64) = it.ensure_indx_loaded(pvcn, mut node_buf)?
+                    parse_index_entry_at(node_buf[pes..pee], follow.to_u64())?
+                }
+                let fn_attr: FileNameAttr = entry.file_name()?
+                it.visited += 1u64
+                if it.visited > it.view.limits.max_dir_entries {
+                    fail .BTreeDepthExceeded { depth: it.depth }
+                }
+                return .Some(make_dir_entry_item(entry.file_ref, fn_attr))
+            }
+            continue
+        }
+
+        // Parse next entry in the current node.
+        let entry: IndexEntryView = if cur_vcn < 0i64 {
+            parse_index_entry_at(it.dir_index.root_entries, off)?
+        } else {
+            parse_index_entry_at(node_buf[es..ee], off)?
+        }
+
+        // Advance offset in current level before descending or yielding.
+        if entry.is_last_entry {
+            it.stack_ended[lvl] = true
+            it.stack_off[lvl] = node_len.to_u32()
+        } else {
+            it.stack_off[lvl] = (off + entry.entry_len.to_u64()).to_u32()
+        }
+
+        if entry.has_subnode {
+            if !it.dir_index.has_allocation {
+                fail .MissingIndexAllocation
+            }
+            if it.depth.to_u64() >= MAX_BTREE_STACK || it.depth >= it.view.limits.max_btree_depth {
+                fail .BTreeDepthExceeded { depth: it.depth + 1u32 }
+            }
+            // If non-last, remember this entry's offset to yield after the subnode completes.
+            it.stack_follow[lvl] = if entry.is_last_entry { 0xFFFF_FFFFu32 } else { off.to_u32() }
+            let next_lvl: u64 = it.depth.to_u64()
+            it.stack_vcn[next_lvl] = entry.subnode_vcn
+            it.stack_off[next_lvl] = 0u32
+            it.stack_follow[next_lvl] = 0xFFFF_FFFFu32
+            it.stack_ended[next_lvl] = false
+            it.depth += 1u32
+            continue
+        }
+
+        if !entry.is_last_entry {
+            let fn_attr: FileNameAttr = entry.file_name()?
+            it.visited += 1u64
+            if it.visited > it.view.limits.max_dir_entries {
+                fail .BTreeDepthExceeded { depth: it.depth }
+            }
+            return .Some(make_dir_entry_item(entry.file_ref, fn_attr))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path Lookup (`lookup_in_dir`, `lookup_path`, `lookup_path_str`) — Zero-Alloc
+// ---------------------------------------------------------------------------
+
+/// Look up a single child name inside directory `dir_record_number` with **0 heap allocations**.
+///
+/// Uses B-tree guided descent when `case_insensitive == true` (O(log N) nodes) and falls back
+/// to exact match filtering over the B-tree when `case_insensitive == false`.
+pub fn NtfsView.lookup_in_dir(
+    v: NtfsView,
+    dir_record_number: u64,
+    name_utf8: [u8],
+    case_insensitive: bool,
+) -> FileRecordRef fails { NtfsError } {
+    let rec_buf: [u8; 4096] = [0u8; 4096]
+    let hdr: MftRecordHeader = v.read_mft_record_into(dir_record_number, mut rec_buf)?
+    let rec_slice: [u8] = rec_buf[0u64..v.boot.file_record_size.to_u64()]
+    let dir_idx: DirIndexView = find_dir_index(rec_slice, hdr)?
+    let node_buf: [u8; 4096] = [0u8; 4096]
+
+    if case_insensitive {
+        // Guided NTFS B-tree search (keys sorted by NTFS uppercase UTF-16 order).
+        let cur_vcn: i64 = -1i64
+        let hops: u32 = 0u32
+        loop {
+            if hops >= v.limits.max_btree_depth {
+                fail .BTreeDepthExceeded { depth: hops }
+            }
+            hops += 1u32
+
+            let (es, ee): (u64, u64) = if cur_vcn < 0i64 {
+                (0u64, dir_idx.root_entries.len())
+            } else {
+                let bh: IndexBlockHeader = v.read_index_block_into(
+                    dir_idx.alloc_runs,
+                    dir_idx.alloc_data_size,
+                    dir_idx.root_header.index_block_size,
+                    cur_vcn,
+                    mut node_buf,
+                )?
+                (
+                    INDEX_BLOCK_HEADER_SIZE + bh.entries_offset.to_u64(),
+                    INDEX_BLOCK_HEADER_SIZE + bh.index_size.to_u64(),
+                )
+            }
+
+            let off: u64 = 0u64
+            let nlen: u64 = ee - es
+            let descended: bool = false
+
+            while off < nlen {
+                let entry: IndexEntryView = if cur_vcn < 0i64 {
+                    parse_index_entry_at(dir_idx.root_entries, off)?
+                } else {
+                    parse_index_entry_at(node_buf[es..ee], off)?
+                }
+                if !entry.is_last_entry {
+                    let fn_attr: FileNameAttr = entry.file_name()?
+                    let c: i32 = cmp_utf8_to_utf16le_upcase(name_utf8, fn_attr.name_utf16le)
+                    if c == 0i32 {
+                        return entry.file_ref
+                    }
+                    if c > 0i32 {
+                        off += entry.entry_len.to_u64()
+                        continue
+                    }
+                    // Target < key: descend into subnode if present, else not found.
+                    if entry.has_subnode {
+                        if !dir_idx.has_allocation {
+                            fail .MissingIndexAllocation
+                        }
+                        cur_vcn = entry.subnode_vcn
+                        descended = true
+                        break
+                    }
+                    fail .NotFound
+                } else {
+                    // LAST_ENTRY: descend into rightmost subnode if present.
+                    if entry.has_subnode {
+                        if !dir_idx.has_allocation {
+                            fail .MissingIndexAllocation
+                        }
+                        cur_vcn = entry.subnode_vcn
+                        descended = true
+                        break
+                    }
+                    fail .NotFound
+                }
+            }
+
+            if !descended {
+                fail .NotFound
+            }
+        }
+    }
+
+    // Case-sensitive exact lookup via in-order B-tree scan (handles multiple case variants cleanly).
+    let it: DirBTreeIter = DirBTreeIter.new(v, dir_idx)
+    loop {
+        let .Some(item) = it.next(mut node_buf)? else { break }
+        let name_slice: [u8] = item.name_utf16le[0u64..item.name_byte_len.to_u64()]
+        if utf16le_eq_utf8(name_slice, name_utf8, false) {
+            return item.file_ref
+        }
+    }
+    fail .NotFound
+}
+
+/// Resolve an absolute or relative path (e.g., `"/dir/sub/file.txt"`, `"dir/sub/file"`, `"/"`)
+/// starting at the root directory (MFT record 5) with **0 heap allocations**.
+pub fn NtfsView.lookup_path(
+    v: NtfsView,
+    path: [u8],
+    case_insensitive: bool,
+) -> FileRecordRef fails { NtfsError } {
+    let cur_ref: FileRecordRef = FileRecordRef {
+        record_number: MFT_RECORD_ROOT_DIR,
+        sequence_number: 5u16,
+    }
+    let pos: u64 = 0u64
+    let n: u64 = path.len()
+    let segs: u32 = 0u32
+
+    while pos < n {
+        // Skip leading or repeated '/' or '\\' separators.
+        while pos < n && (path[pos] == 0x2Fu8 || path[pos] == 0x5Cu8) {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let start: u64 = pos
+        while pos < n && path[pos] != 0x2Fu8 && path[pos] != 0x5Cu8 {
+            pos += 1u64
+        }
+        let seg: [u8] = path[start..pos]
+        if seg.len() == 1u64 && seg[0u64] == 0x2Eu8 {
+            continue
+        }
+        if segs >= v.limits.max_path_depth {
+            fail .InvalidPath
+        }
+        segs += 1u32
+        cur_ref = v.lookup_in_dir(cur_ref.record_number, seg, case_insensitive)?
+    }
+
+    cur_ref
+}
+
+/// Convenience `str` wrapper for `NtfsView.lookup_path` (0 heap allocations).
+@inline(always)
+pub fn NtfsView.lookup_path_str(
+    v: NtfsView,
+    path: str,
+    case_insensitive: bool,
+) -> FileRecordRef fails { NtfsError } {
+    v.lookup_path(path, case_insensitive)?
+}
+
+// ---------------------------------------------------------------------------
+// Allocating Directory Listing Convenience Wrapper
+// ---------------------------------------------------------------------------
+
+/// Owned directory entry returned by `NtfsView.list_dir`.
+@derive(Eq, Show)
+pub struct DirEntryOwned {
+    pub record_number: u64
+    pub sequence_number: u16
+    pub name: str
+    pub is_directory: bool
+    pub data_size: u64
+    pub flags: u32
+    pub file_namespace: FileNamespace
+}
+
+/// List all entries of directory `dir_record_number` in NTFS B-tree in-order sequence.
+pub fn NtfsView.list_dir(v: NtfsView, dir_record_number: u64) -> Vec<DirEntryOwned> fails { NtfsError } {
+    let rec_buf: [u8; 4096] = [0u8; 4096]
+    let hdr: MftRecordHeader = v.read_mft_record_into(dir_record_number, mut rec_buf)?
+    let rec_slice: [u8] = rec_buf[0u64..v.boot.file_record_size.to_u64()]
+    let dir_idx: DirIndexView = find_dir_index(rec_slice, hdr)?
+
+    let node_buf: [u8; 4096] = [0u8; 4096]
+    let name_buf: [u8; 768] = [0u8; 768]
+    let out: Vec<DirEntryOwned> = []
+    let it: DirBTreeIter = DirBTreeIter.new(v, dir_idx)
+    loop {
+        let .Some(item) = it.next(mut node_buf)? else { break }
+        let nlen: u64 = item.name_utf8_into(mut name_buf)?
+        let name: str = std.text.from_utf8_slice(name_buf[0u64..nlen]) catch {
+            std.Malformed { .. } => fail .InvalidStructuredValue { attr_type: ATTR_FILE_NAME },
+        }
+        out.push(DirEntryOwned {
+            record_number: item.file_ref.record_number,
+            sequence_number: item.file_ref.sequence_number,
+            name,
+            is_directory: item.is_directory(),
+            data_size: item.data_size,
+            flags: item.flags,
+            file_namespace: item.file_namespace,
+        })
+    }
+    out
+}

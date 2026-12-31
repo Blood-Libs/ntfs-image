@@ -1,0 +1,699 @@
+/// NTFS Attribute iteration (`AttributeIter`, `AttributeView`) and typed zero-allocation
+/// attribute decoders: `$STANDARD_INFORMATION`, `$ATTRIBUTE_LIST`, `$FILE_NAME`,
+/// `$VOLUME_NAME`, and `$VOLUME_INFORMATION`.
+namespace ntfs_image
+
+// ---------------------------------------------------------------------------
+// NTFS Attribute Type & Flag Constants
+// ---------------------------------------------------------------------------
+
+pub const ATTR_STANDARD_INFORMATION: u32 = 0x10u32
+pub const ATTR_ATTRIBUTE_LIST: u32 = 0x20u32
+pub const ATTR_FILE_NAME: u32 = 0x30u32
+pub const ATTR_OBJECT_ID: u32 = 0x40u32
+pub const ATTR_SECURITY_DESCRIPTOR: u32 = 0x50u32
+pub const ATTR_VOLUME_NAME: u32 = 0x60u32
+pub const ATTR_VOLUME_INFORMATION: u32 = 0x70u32
+pub const ATTR_DATA: u32 = 0x80u32
+pub const ATTR_INDEX_ROOT: u32 = 0x90u32
+pub const ATTR_INDEX_ALLOCATION: u32 = 0xA0u32
+pub const ATTR_BITMAP: u32 = 0xB0u32
+pub const ATTR_REPARSE_POINT: u32 = 0xC0u32
+pub const ATTR_EA_INFORMATION: u32 = 0xD0u32
+pub const ATTR_EA: u32 = 0xE0u32
+pub const ATTR_PROPERTY_SET: u32 = 0xF0u32
+pub const ATTR_LOGGED_UTILITY_STREAM: u32 = 0x100u32
+pub const ATTR_END_MARKER: u32 = 0xFFFF_FFFFu32
+
+/// Attribute header flags (`NtfsAttributeFlags`).
+pub const ATTR_FLAG_COMPRESSED: u16 = 0x0001u16
+pub const ATTR_FLAG_ENCRYPTED: u16 = 0x4000u16
+pub const ATTR_FLAG_SPARSE: u16 = 0x8000u16
+
+/// Windows/NTFS file attribute flags (`$STANDARD_INFORMATION` & `$FILE_NAME`).
+pub const FILE_ATTR_READ_ONLY: u32 = 0x0001u32
+pub const FILE_ATTR_HIDDEN: u32 = 0x0002u32
+pub const FILE_ATTR_SYSTEM: u32 = 0x0004u32
+pub const FILE_ATTR_ARCHIVE: u32 = 0x0020u32
+pub const FILE_ATTR_DEVICE: u32 = 0x0040u32
+pub const FILE_ATTR_NORMAL: u32 = 0x0080u32
+pub const FILE_ATTR_TEMPORARY: u32 = 0x0100u32
+pub const FILE_ATTR_SPARSE_FILE: u32 = 0x0200u32
+pub const FILE_ATTR_REPARSE_POINT: u32 = 0x0400u32
+pub const FILE_ATTR_COMPRESSED: u32 = 0x0800u32
+pub const FILE_ATTR_OFFLINE: u32 = 0x1000u32
+pub const FILE_ATTR_NOT_CONTENT_INDEXED: u32 = 0x2000u32
+pub const FILE_ATTR_ENCRYPTED: u32 = 0x4000u32
+/// Directory flag stored in `$FILE_NAME.file_attributes` (`DUP_FILE_NAME_INDEX_PRESENT`).
+pub const FILE_ATTR_DIRECTORY: u32 = 0x1000_0000u32
+
+/// Volume flags (`$VOLUME_INFORMATION`).
+pub const VOL_FLAG_IS_DIRTY: u16 = 0x0001u16
+pub const VOL_FLAG_RESIZE_LOG_FILE: u16 = 0x0002u16
+pub const VOL_FLAG_UPGRADE_ON_MOUNT: u16 = 0x0004u16
+pub const VOL_FLAG_MOUNTED_ON_NT4: u16 = 0x0008u16
+pub const VOL_FLAG_DELETE_USN_UNDERWAY: u16 = 0x0010u16
+pub const VOL_FLAG_REPAIR_OBJECT_ID: u16 = 0x0020u16
+pub const VOL_FLAG_CHKDSK_UNDERWAY: u16 = 0x4000u16
+pub const VOL_FLAG_MODIFIED_BY_CHKDSK: u16 = 0x8000u16
+
+/// 100-nanosecond ticks between Windows FILETIME epoch (`1601-01-01`) and Unix epoch (`1970-01-01`).
+pub const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000u64
+
+/// Convert a Windows NTFS FILETIME (100ns intervals since `1601-01-01T00:00:00Z`) to Unix seconds.
+@inline(always)
+pub fn filetime_to_unix_secs(ft: u64) -> i64 {
+    if ft >= FILETIME_UNIX_EPOCH_TICKS {
+        ((ft - FILETIME_UNIX_EPOCH_TICKS) / 10_000_000u64).to_i64()
+    } else {
+        let diff: u64 = FILETIME_UNIX_EPOCH_TICKS - ft
+        let secs: u64 = (diff + 9_999_999u64) / 10_000_000u64
+        0i64 - secs.to_i64()
+    }
+}
+
+/// Convert Unix seconds (>= 0) to Windows NTFS FILETIME ticks.
+@inline(always)
+pub fn unix_secs_to_filetime(unix_secs: u64) -> u64 {
+    FILETIME_UNIX_EPOCH_TICKS + (unix_secs * 10_000_000u64)
+}
+
+// ---------------------------------------------------------------------------
+// AttributeType Enum
+// ---------------------------------------------------------------------------
+
+/// Typed NTFS attribute kind.
+@derive(Copy, Eq, Show)
+pub enum AttributeType {
+    StandardInformation
+    AttributeList
+    FileName
+    ObjectId
+    SecurityDescriptor
+    VolumeName
+    VolumeInformation
+    Data
+    IndexRoot
+    IndexAllocation
+    Bitmap
+    ReparsePoint
+    EaInformation
+    Ea
+    PropertySet
+    LoggedUtilityStream
+    Unknown { pub raw: u32 }
+}
+
+/// Map a raw `u32` NTFS attribute type code to `AttributeType`.
+pub fn AttributeType.from_u32(raw: u32) -> AttributeType {
+    match raw {
+        0x10u32 => .StandardInformation,
+        0x20u32 => .AttributeList,
+        0x30u32 => .FileName,
+        0x40u32 => .ObjectId,
+        0x50u32 => .SecurityDescriptor,
+        0x60u32 => .VolumeName,
+        0x70u32 => .VolumeInformation,
+        0x80u32 => .Data,
+        0x90u32 => .IndexRoot,
+        0xA0u32 => .IndexAllocation,
+        0xB0u32 => .Bitmap,
+        0xC0u32 => .ReparsePoint,
+        0xD0u32 => .EaInformation,
+        0xE0u32 => .Ea,
+        0xF0u32 => .PropertySet,
+        0x100u32 => .LoggedUtilityStream,
+        _ => .Unknown { raw },
+    }
+}
+
+/// Convert `AttributeType` back to its raw `u32` on-disk code.
+pub fn AttributeType.to_u32(t: AttributeType) -> u32 {
+    match t {
+        .StandardInformation => ATTR_STANDARD_INFORMATION,
+        .AttributeList => ATTR_ATTRIBUTE_LIST,
+        .FileName => ATTR_FILE_NAME,
+        .ObjectId => ATTR_OBJECT_ID,
+        .SecurityDescriptor => ATTR_SECURITY_DESCRIPTOR,
+        .VolumeName => ATTR_VOLUME_NAME,
+        .VolumeInformation => ATTR_VOLUME_INFORMATION,
+        .Data => ATTR_DATA,
+        .IndexRoot => ATTR_INDEX_ROOT,
+        .IndexAllocation => ATTR_INDEX_ALLOCATION,
+        .Bitmap => ATTR_BITMAP,
+        .ReparsePoint => ATTR_REPARSE_POINT,
+        .EaInformation => ATTR_EA_INFORMATION,
+        .Ea => ATTR_EA,
+        .PropertySet => ATTR_PROPERTY_SET,
+        .LoggedUtilityStream => ATTR_LOGGED_UTILITY_STREAM,
+        .Unknown { raw } => raw,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AttributeView & AttributeIter (Zero-Alloc over Fixed-Up MFT Record)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single NTFS attribute inside a USA-fixed-up MFT record.
+@derive(Copy)
+pub struct AttributeView {
+    /// Raw `u32` attribute type code.
+    pub attr_type_raw: u32
+    /// Typed `AttributeType`.
+    pub attr_type: AttributeType
+    /// Total on-disk attribute length in bytes.
+    pub attr_len: u32
+    /// `false` for resident attributes, `true` for non-resident attributes.
+    pub non_resident: bool
+    /// Attribute header flags (`ATTR_FLAG_COMPRESSED`, `ATTR_FLAG_ENCRYPTED`, `ATTR_FLAG_SPARSE`).
+    pub flags: u16
+    /// Unique attribute instance identifier within the MFT record.
+    pub attr_id: u16
+    /// Zero-copy attribute name slice in UTF-16LE (empty if unnamed).
+    pub name_utf16le: [u8]
+
+    // -- Resident fields (valid when `!non_resident`) --
+    /// Zero-copy resident attribute value slice (empty when `non_resident == true`).
+    pub resident_data: [u8]
+    /// Resident `indexed_flag` byte.
+    pub indexed_flag: u8
+
+    // -- Non-resident fields (valid when `non_resident`) --
+    /// Lowest VCN covered by this attribute extent.
+    pub lowest_vcn: i64
+    /// Highest VCN covered by this attribute extent.
+    pub highest_vcn: i64
+    /// Compression unit exponent (`2^compression_unit` clusters per unit; `0` if uncompressed).
+    pub compression_unit: u8
+    /// Allocated byte size (cluster multiple).
+    pub allocated_size: u64
+    /// Logical data size in bytes.
+    pub data_size: u64
+    /// Initialized data size in bytes.
+    pub initialized_size: u64
+    /// Zero-copy raw NTFS Data Runs slice (empty when `!non_resident`).
+    pub data_runs_raw: [u8]
+}
+
+@inline(always)
+pub fn AttributeView.is_resident(a: AttributeView) -> bool {
+    !a.non_resident
+}
+
+@inline(always)
+pub fn AttributeView.is_compressed(a: AttributeView) -> bool {
+    (a.flags & ATTR_FLAG_COMPRESSED) != 0u16
+}
+
+@inline(always)
+pub fn AttributeView.is_encrypted(a: AttributeView) -> bool {
+    (a.flags & ATTR_FLAG_ENCRYPTED) != 0u16
+}
+
+@inline(always)
+pub fn AttributeView.is_sparse(a: AttributeView) -> bool {
+    (a.flags & ATTR_FLAG_SPARSE) != 0u16
+}
+
+@inline(always)
+pub fn AttributeView.value_size(a: AttributeView) -> u64 {
+    if a.non_resident { a.data_size } else { a.resident_data.len() }
+}
+
+@inline(always)
+pub fn AttributeView.name_is_empty(a: AttributeView) -> bool {
+    a.name_utf16le.len() == 0u64
+}
+
+/// Zero-allocation exact (case-sensitive) equality check of the attribute's UTF-16LE name against UTF-8 bytes.
+@inline(always)
+pub fn AttributeView.name_eq_utf8(a: AttributeView, expected: [u8]) -> bool {
+    utf16le_eq_utf8(a.name_utf16le, expected, false)
+}
+
+/// Zero-allocation case-insensitive equality check of the attribute's UTF-16LE name against UTF-8 bytes.
+@inline(always)
+pub fn AttributeView.name_eq_utf8_ignore_case(a: AttributeView, expected: [u8]) -> bool {
+    utf16le_eq_utf8(a.name_utf16le, expected, true)
+}
+
+/// Create a zero-allocation `DataRunIter` over this non-resident attribute's runlist.
+@inline(always)
+pub fn AttributeView.data_runs(a: AttributeView, cluster_size: u32) -> DataRunIter from { a } fails { NtfsError } {
+    if !a.non_resident {
+        fail .UnexpectedResidency { attr_type: a.attr_type_raw }
+    }
+    DataRunIter.new(a.data_runs_raw, cluster_size)
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over all attributes in a USA-fixed-up MFT record.
+@derive(Copy)
+pub struct AttributeIter {
+    priv record: [u8]
+    priv offset: u64
+    priv end: u64
+    priv done: bool
+}
+
+/// Construct an `AttributeIter` over fixed-up MFT record bytes `record` and parsed `header`.
+pub fn AttributeIter.new(record: [u8], header: MftRecordHeader) -> AttributeIter from { record } fails { NtfsError } {
+    let start: u64 = header.first_attr_offset.to_u64()
+    let end: u64 = header.used_size.to_u64()
+    if end > record.len() || start > end {
+        fail .InvalidRecordSizes {
+            used: header.used_size,
+            allocated: header.allocated_size,
+            record_size: record.len().to_u32(),
+        }
+    }
+    AttributeIter {
+        record,
+        offset: start,
+        end,
+        done: false,
+    }
+}
+
+/// Convenience method to construct an `AttributeIter` directly from an `MftRecordBuf`.
+@inline(always)
+pub fn MftRecordBuf.attributes(r: MftRecordBuf) -> AttributeIter from { r } fails { NtfsError } {
+    AttributeIter.new(r.data[0u64..r.len.to_u64()], r.header)?
+}
+
+/// Parse a single NTFS attribute starting at `off` inside fixed-up `record[0..end]`.
+/// Returns `.None` at the `0xFFFFFFFF` end marker, or `.Some((attr_view, next_offset))` borrowing `record`.
+pub fn parse_attribute_at(
+    record: [u8],
+    off: u64,
+    end: u64,
+) -> Option<(AttributeView, u64)> from { record } fails { NtfsError } {
+    if off + 4u64 > end {
+        return .None
+    }
+
+    let attr_type_raw: u32 = load_u32_le(record, off)
+    if attr_type_raw == ATTR_END_MARKER {
+        return .None
+    }
+
+    let rem: u64 = end - off
+    if rem < 16u64 {
+        fail .InvalidAttributeHeader { offset: off }
+    }
+
+    let attr_len: u32 = load_u32_le(record, off + 4u64)
+    let attr_len_u64: u64 = attr_len.to_u64()
+    if attr_len_u64 < 16u64 || attr_len_u64 > rem {
+        fail .InvalidAttributeHeader { offset: off }
+    }
+
+    let non_res_byte: u8 = record[off + 8u64]
+    let non_resident: bool = non_res_byte != 0u8
+    let name_chars: u64 = record[off + 9u64].to_u64()
+    let name_off: u64 = load_u16_le(record, off + 10u64).to_u64()
+    let flags: u16 = load_u16_le(record, off + 12u64)
+    let attr_id: u16 = load_u16_le(record, off + 14u64)
+
+    let name_bytes: u64 = name_chars * 2u64
+    let name_utf16le: [u8] = if name_bytes == 0u64 || name_off == 0u64 {
+        record[off..off]
+    } else {
+        if name_off >= attr_len_u64 || name_off + name_bytes > attr_len_u64 {
+            fail .InvalidAttributeName { offset: off }
+        }
+        record[off + name_off..off + name_off + name_bytes]
+    }
+
+    let attr_type: AttributeType = AttributeType.from_u32(attr_type_raw)
+
+    if !non_resident {
+        if attr_len_u64 < 24u64 {
+            fail .InvalidResidentBounds { offset: off }
+        }
+        let val_len: u64 = load_u32_le(record, off + 16u64).to_u64()
+        let val_off: u64 = load_u16_le(record, off + 20u64).to_u64()
+        let indexed_flag: u8 = record[off + 22u64]
+        if val_off > attr_len_u64 || val_off + val_len > attr_len_u64 {
+            fail .InvalidResidentBounds { offset: off }
+        }
+        let resident_data: [u8] = record[off + val_off..off + val_off + val_len]
+        let view: AttributeView = AttributeView {
+            attr_type_raw,
+            attr_type,
+            attr_len,
+            non_resident: false,
+            flags,
+            attr_id,
+            name_utf16le,
+            resident_data,
+            indexed_flag,
+            lowest_vcn: 0i64,
+            highest_vcn: 0i64,
+            compression_unit: 0u8,
+            allocated_size: val_len,
+            data_size: val_len,
+            initialized_size: val_len,
+            data_runs_raw: record[off..off],
+        }
+        return .Some((view, off + attr_len_u64))
+    }
+
+    if attr_len_u64 < 64u64 {
+        fail .InvalidNonResidentHeader { offset: off }
+    }
+    let lowest_vcn: i64 = load_i64_le(record, off + 16u64)
+    let highest_vcn: i64 = load_i64_le(record, off + 24u64)
+    let runs_off: u64 = load_u16_le(record, off + 32u64).to_u64()
+    let compression_unit: u8 = record[off + 34u64]
+    let allocated_size: u64 = load_u64_le(record, off + 40u64)
+    let data_size: u64 = load_u64_le(record, off + 48u64)
+    let initialized_size: u64 = load_u64_le(record, off + 56u64)
+
+    if runs_off > attr_len_u64 {
+        fail .InvalidNonResidentHeader { offset: off }
+    }
+    let data_runs_raw: [u8] = record[off + runs_off..off + attr_len_u64]
+
+    let view: AttributeView = AttributeView {
+        attr_type_raw,
+        attr_type,
+        attr_len,
+        non_resident: true,
+        flags,
+        attr_id,
+        name_utf16le,
+        resident_data: record[off..off],
+        indexed_flag: 0u8,
+        lowest_vcn,
+        highest_vcn,
+        compression_unit,
+        allocated_size,
+        data_size,
+        initialized_size,
+        data_runs_raw,
+    }
+    .Some((view, off + attr_len_u64))
+}
+
+/// Yield the next `AttributeView` in the MFT record, or `.None` at the `0xFFFFFFFF` end marker.
+pub fn AttributeIter.next(mut it: AttributeIter) -> Option<AttributeView> from { it } fails { NtfsError } {
+    if it.done {
+        return .None
+    }
+    let .Some((view, next_off)) = parse_attribute_at(it.record, it.offset, it.end)? else {
+        it.done = true
+        return .None
+    }
+    it.offset = next_off
+    .Some(view)
+}
+
+// ---------------------------------------------------------------------------
+// $STANDARD_INFORMATION (0x10)
+// ---------------------------------------------------------------------------
+
+/// Parsed `$STANDARD_INFORMATION` attribute (`48` bytes NTFS 1.x/3.0, `72` bytes NTFS 3.x).
+@derive(Copy, Eq, Show)
+pub struct StandardInformation {
+    pub created: u64
+    pub modified: u64
+    pub mft_modified: u64
+    pub accessed: u64
+    pub file_attributes: u32
+    pub max_versions: u32
+    pub version: u32
+    pub class_id: u32
+    pub has_ntfs3: bool
+    pub owner_id: u32
+    pub security_id: u32
+    pub quota_charged: u64
+    pub usn: u64
+}
+
+/// Parse a `$STANDARD_INFORMATION` attribute payload (`>= 48` bytes).
+pub fn StandardInformation.parse(data: [u8]) -> StandardInformation fails { NtfsError } {
+    if data.len() < 48u64 {
+        fail .InvalidStructuredValue { attr_type: ATTR_STANDARD_INFORMATION }
+    }
+    let created: u64 = load_u64_le(data, 0u64)
+    let modified: u64 = load_u64_le(data, 8u64)
+    let mft_modified: u64 = load_u64_le(data, 16u64)
+    let accessed: u64 = load_u64_le(data, 24u64)
+    let file_attributes: u32 = load_u32_le(data, 32u64)
+    let max_versions: u32 = load_u32_le(data, 36u64)
+    let version: u32 = load_u32_le(data, 40u64)
+    let class_id: u32 = load_u32_le(data, 44u64)
+
+    if data.len() >= 72u64 {
+        StandardInformation {
+            created,
+            modified,
+            mft_modified,
+            accessed,
+            file_attributes,
+            max_versions,
+            version,
+            class_id,
+            has_ntfs3: true,
+            owner_id: load_u32_le(data, 48u64),
+            security_id: load_u32_le(data, 52u64),
+            quota_charged: load_u64_le(data, 56u64),
+            usn: load_u64_le(data, 64u64),
+        }
+    } else {
+        StandardInformation {
+            created,
+            modified,
+            mft_modified,
+            accessed,
+            file_attributes,
+            max_versions,
+            version,
+            class_id,
+            has_ntfs3: false,
+            owner_id: 0u32,
+            security_id: 0u32,
+            quota_charged: 0u64,
+            usn: 0u64,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// $FILE_NAME (0x30)
+// ---------------------------------------------------------------------------
+
+/// Character set namespace of an NTFS `$FILE_NAME` attribute.
+@derive(Copy, Eq, Show)
+pub enum FileNamespace {
+    Posix
+    Win32
+    Dos
+    Win32AndDos
+}
+
+pub fn FileNamespace.from_u8(raw: u8) -> FileNamespace fails { NtfsError } {
+    match raw {
+        0u8 => .Posix,
+        1u8 => .Win32,
+        2u8 => .Dos,
+        3u8 => .Win32AndDos,
+        _ => fail .InvalidFileNamespace { raw },
+    }
+}
+
+pub fn FileNamespace.to_u8(ns: FileNamespace) -> u8 {
+    match ns {
+        .Posix => 0u8,
+        .Win32 => 1u8,
+        .Dos => 2u8,
+        .Win32AndDos => 3u8,
+    }
+}
+
+/// Zero-copy parsed `$FILE_NAME` attribute or directory index key (`66` byte header + UTF-16LE name).
+@derive(Copy)
+pub struct FileNameAttr {
+    pub parent_ref: FileRecordRef
+    pub created: u64
+    pub modified: u64
+    pub mft_modified: u64
+    pub accessed: u64
+    pub allocated_size: u64
+    pub data_size: u64
+    pub flags: u32
+    pub reparse_tag: u32
+    pub name_char_len: u8
+    pub file_namespace: FileNamespace
+    /// Zero-copy UTF-16LE filename bytes (`name_char_len * 2` bytes).
+    pub name_utf16le: [u8]
+}
+
+/// Parse a `$FILE_NAME` value (either from an MFT `$FILE_NAME` attribute or an Index Entry key).
+pub fn FileNameAttr.parse(data: [u8]) -> FileNameAttr from { data } fails { NtfsError } {
+    if data.len() < 68u64 {
+        fail .InvalidStructuredValue { attr_type: ATTR_FILE_NAME }
+    }
+    let parent_ref: FileRecordRef = FileRecordRef.parse(data, 0u64)
+    let created: u64 = load_u64_le(data, 8u64)
+    let modified: u64 = load_u64_le(data, 16u64)
+    let mft_modified: u64 = load_u64_le(data, 24u64)
+    let accessed: u64 = load_u64_le(data, 32u64)
+    let allocated_size: u64 = load_u64_le(data, 40u64)
+    let data_size: u64 = load_u64_le(data, 48u64)
+    let flags: u32 = load_u32_le(data, 56u64)
+    let reparse_tag: u32 = load_u32_le(data, 60u64)
+    let name_char_len: u8 = data[64u64]
+    let ns_raw: u8 = data[65u64]
+    let file_namespace: FileNamespace = FileNamespace.from_u8(ns_raw)?
+
+    let name_bytes: u64 = name_char_len.to_u64() * 2u64
+    if 66u64 + name_bytes > data.len() {
+        fail .InvalidStructuredValue { attr_type: ATTR_FILE_NAME }
+    }
+    let name_utf16le: [u8] = data[66u64..66u64 + name_bytes]
+
+    FileNameAttr {
+        parent_ref,
+        created,
+        modified,
+        mft_modified,
+        accessed,
+        allocated_size,
+        data_size,
+        flags,
+        reparse_tag,
+        name_char_len,
+        file_namespace,
+        name_utf16le,
+    }
+}
+
+/// Returns `true` if `flags` contains `FILE_ATTR_DIRECTORY` (`0x1000_0000`).
+@inline(always)
+pub fn FileNameAttr.is_directory(f: FileNameAttr) -> bool {
+    (f.flags & FILE_ATTR_DIRECTORY) != 0u32
+}
+
+/// Zero-allocation decode of the UTF-16LE filename into `dst` as UTF-8, returning bytes written.
+@inline(always)
+pub fn FileNameAttr.name_utf8_into(f: FileNameAttr, mut dst: [u8]) -> u64 fails { NtfsError } {
+    utf16le_to_utf8_into(f.name_utf16le, mut dst)?
+}
+
+/// Zero-allocation equality check against UTF-8 bytes (case-sensitive or case-insensitive).
+@inline(always)
+pub fn FileNameAttr.name_eq_utf8(f: FileNameAttr, expected: [u8], case_insensitive: bool) -> bool {
+    utf16le_eq_utf8(f.name_utf16le, expected, case_insensitive)
+}
+
+// ---------------------------------------------------------------------------
+// $VOLUME_NAME (0x60) & $VOLUME_INFORMATION (0x70)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy parsed `$VOLUME_NAME` attribute (up to 128 UTF-16 code units / 256 bytes).
+@derive(Copy)
+pub struct VolumeNameAttr {
+    pub name_utf16le: [u8]
+}
+
+pub fn VolumeNameAttr.parse(data: [u8]) -> VolumeNameAttr from { data } fails { NtfsError } {
+    if data.len() > 256u64 || (data.len() & 1u64) != 0u64 {
+        fail .InvalidStructuredValue { attr_type: ATTR_VOLUME_NAME }
+    }
+    VolumeNameAttr { name_utf16le: data }
+}
+
+@inline(always)
+pub fn VolumeNameAttr.name_utf8_into(v: VolumeNameAttr, mut dst: [u8]) -> u64 fails { NtfsError } {
+    utf16le_to_utf8_into(v.name_utf16le, mut dst)?
+}
+
+/// Parsed `$VOLUME_INFORMATION` attribute (`>= 12` bytes).
+@derive(Copy, Eq, Show)
+pub struct VolumeInformationAttr {
+    pub major_version: u8
+    pub minor_version: u8
+    pub flags: u16
+}
+
+pub fn VolumeInformationAttr.parse(data: [u8]) -> VolumeInformationAttr fails { NtfsError } {
+    if data.len() < 12u64 {
+        fail .InvalidStructuredValue { attr_type: ATTR_VOLUME_INFORMATION }
+    }
+    VolumeInformationAttr {
+        major_version: data[8u64],
+        minor_version: data[9u64],
+        flags: load_u16_le(data, 10u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// $ATTRIBUTE_LIST (0x20) Zero-Alloc Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-copy entry from an `$ATTRIBUTE_LIST` (`0x20`) attribute payload.
+@derive(Copy)
+pub struct AttributeListEntry {
+    pub attr_type_raw: u32
+    pub attr_type: AttributeType
+    pub record_len: u16
+    pub lowest_vcn: i64
+    pub file_ref: FileRecordRef
+    pub attr_id: u16
+    pub name_utf16le: [u8]
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over `$ATTRIBUTE_LIST` entries.
+@derive(Copy)
+pub struct AttributeListIter {
+    priv data: [u8]
+    priv offset: u64
+}
+
+@inline(always)
+pub fn AttributeListIter.new(data: [u8]) -> AttributeListIter from { data } {
+    AttributeListIter { data, offset: 0u64 }
+}
+
+pub fn AttributeListIter.next(mut it: AttributeListIter) -> Option<AttributeListEntry> fails { NtfsError } {
+    if it.offset >= it.data.len() {
+        return .None
+    }
+    let off: u64 = it.offset
+    if off + 26u64 > it.data.len() {
+        fail .InvalidStructuredValue { attr_type: ATTR_ATTRIBUTE_LIST }
+    }
+    let attr_type_raw: u32 = load_u32_le(it.data, off)
+    let record_len: u16 = load_u16_le(it.data, off + 4u64)
+    let rlen_u64: u64 = record_len.to_u64()
+    if rlen_u64 < 26u64 || off + rlen_u64 > it.data.len() {
+        fail .InvalidStructuredValue { attr_type: ATTR_ATTRIBUTE_LIST }
+    }
+    let name_chars: u64 = it.data[off + 6u64].to_u64()
+    let name_off: u64 = it.data[off + 7u64].to_u64()
+    let lowest_vcn: i64 = load_i64_le(it.data, off + 8u64)
+    let file_ref: FileRecordRef = FileRecordRef.parse(it.data, off + 16u64)
+    let attr_id: u16 = load_u16_le(it.data, off + 24u64)
+
+    let name_bytes: u64 = name_chars * 2u64
+    let name_utf16le: [u8] = if name_bytes == 0u64 {
+        it.data[off..off]
+    } else {
+        if name_off + name_bytes > rlen_u64 {
+            fail .InvalidStructuredValue { attr_type: ATTR_ATTRIBUTE_LIST }
+        }
+        it.data[off + name_off..off + name_off + name_bytes]
+    }
+
+    it.offset = off + rlen_u64
+    .Some(AttributeListEntry {
+        attr_type_raw,
+        attr_type: AttributeType.from_u32(attr_type_raw),
+        record_len,
+        lowest_vcn,
+        file_ref,
+        attr_id,
+        name_utf16le,
+    })
+}

@@ -1,0 +1,351 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `NtfsView`, `AttributeIter`,
+/// `DataRunIter`, `IndexEntryIter`, `DirBTreeIter`, `lookup_path`, `read_file_into`, and
+/// `lznt1_decompress_into`, plus `std.Tape` property round-trips and zero-trap fuzz tests.
+namespace ntfs_image
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_ntfs_walk(image: [u8]) -> u64 fails { NtfsError } {
+    let v: NtfsView = NtfsView.parse(image)?
+    let vi: VolumeInformationAttr = v.read_volume_info()?
+    let vname_buf: [u8; 128] = [0u8; 128]
+    let vname_len: u64 = v.read_volume_name_into(mut vname_buf)? ?? 0u64
+
+    let acc: u64 = v.boot.volume_serial_number
+        ^ vi.major_version.to_u64()
+        ^ vi.minor_version.to_u64()
+        ^ vname_len
+
+    let rec_buf: [u8; 4096] = [0u8; 4096]
+    let node_buf: [u8; 4096] = [0u8; 4096]
+    let name_buf: [u8; 512] = [0u8; 512]
+    let file_buf: [u8; 8192] = [0u8; 8192]
+    let rsz: u64 = v.boot.file_record_size.to_u64()
+
+    // Walk root directory via zero-alloc DirBTreeIter.
+    let root_hdr: MftRecordHeader = v.read_mft_record_into(MFT_RECORD_ROOT_DIR, mut rec_buf)?
+    let root_idx: DirIndexView = find_dir_index(rec_buf[0u64..rsz], root_hdr)?
+    let root_it: DirBTreeIter = DirBTreeIter.new(v, root_idx)
+
+    loop {
+        let .Some(item) = root_it.next(mut node_buf)? else { break }
+        let nlen: u64 = item.name_utf8_into(mut name_buf)?
+        acc = (acc * 131u64) ^ item.file_ref.record_number ^ nlen
+
+        if item.is_directory() {
+            // Walk large subdirectory (with $INDEX_ALLOCATION "INDX" blocks) with 0 allocs!
+            let sub_rec: [u8; 4096] = [0u8; 4096]
+            let sub_node: [u8; 4096] = [0u8; 4096]
+            let sub_hdr: MftRecordHeader = v.read_mft_record_into(item.file_ref.record_number, mut sub_rec)?
+            let sub_idx: DirIndexView = find_dir_index(sub_rec[0u64..rsz], sub_hdr)?
+            let sub_it: DirBTreeIter = DirBTreeIter.new(v, sub_idx)
+            loop {
+                let .Some(se) = sub_it.next(mut sub_node)? else { break }
+                let sn: u64 = se.name_utf8_into(mut name_buf)?
+                acc = (acc * 37u64) ^ se.file_ref.record_number ^ sn
+                if !se.is_directory() && se.data_size <= 8192u64 {
+                    let read_n: u64 = v.read_file_into(se.file_ref.record_number, mut file_buf)?
+                    acc = acc ^ read_n ^ (if read_n > 0u64 { file_buf[0u64].to_u64() } else { 0u64 })
+                }
+            }
+        } else {
+            // Exercise AttributeIter + DataRunIter + read_file_into with 0 heap allocs.
+            let frec: [u8; 4096] = [0u8; 4096]
+            let fhdr: MftRecordHeader = v.read_mft_record_into(item.file_ref.record_number, mut frec)?
+            let ait: AttributeIter = AttributeIter.new(frec[0u64..rsz], fhdr)?
+            loop {
+                let .Some(a) = ait.next()? else { break }
+                acc = acc ^ a.attr_type_raw.to_u64()
+                if a.attr_type_raw == ATTR_DATA && !a.is_resident() {
+                    let dit: DataRunIter = a.data_runs(v.boot.cluster_size)?
+                    loop {
+                        let .Some(dr) = dit.next()? else { break }
+                        acc = (acc * 17u64) ^ dr.lcn ^ dr.clusters
+                    }
+                }
+            }
+            if item.data_size <= 8192u64 {
+                let rn: u64 = v.read_file_into(item.file_ref.record_number, mut file_buf)?
+                acc = acc ^ rn
+            }
+        }
+    }
+
+    // Exercise IndexEntryIter directly on root $INDEX_ROOT.
+    let ie_it: IndexEntryIter = IndexEntryIter.new(root_idx.root_entries)
+    loop {
+        let .Some(ie) = ie_it.next()? else { break }
+        acc = acc ^ ie.entry_len.to_u64()
+    }
+
+    // Zero-alloc path lookups (resident, multi-run, sparse, large INDX child).
+    let p1: FileRecordRef = v.lookup_path_str("/resident.txt", true)?
+    let p2: FileRecordRef = v.lookup_path_str("/multirun.bin", false)?
+    let p3: FileRecordRef = v.lookup_path_str("/sparse.dat", true)?
+    let p4: FileRecordRef = v.lookup_path_str("/BIG/f_12.txt", true)?
+    acc ^ p1.record_number ^ p2.record_number ^ p3.record_number ^ p4.record_number
+}
+
+test "budget_zero_alloc_full_ntfs_view_iters_and_read" {
+    let cfg: NtfsWriterConfig = NtfsWriterConfig.default_ntfs()
+    cfg.index_block_size = 1024u32
+    let w: NtfsImageWriter = NtfsImageWriter.new(cfg)?
+    let _ = w.add_dir_with_options("/big", 0u32, true, DEFAULT_NTFS_FILETIME)?
+    let _ = w.add_file("/resident.txt", "zero-alloc resident payload")?
+
+    let mr: Vec<u8> = pattern_vec(3500u64, 19u64, 3u64)
+    let _ = w.add_file_with_options("/multirun.bin", mr.view_of(), FILE_ATTR_ARCHIVE, .MultiRun, DEFAULT_NTFS_FILETIME)?
+
+    let segs: Vec<NtfsSparseSegment> = [
+        NtfsSparseSegment { vcn: 1u64, data: pattern_vec(400u64, 7u64, 1u64) },
+    ]
+    let _ = w.add_sparse_file("/sparse.dat", 3072u64, move segs, FILE_ATTR_ARCHIVE, DEFAULT_NTFS_FILETIME)?
+
+    let i: u64 = 0u64
+    while i < 20u64 {
+        let p: str = if i < 10u64 { "/big/f_0$i.txt" } else { "/big/f_$i.txt" }
+        let _ = w.add_file(p, "entry")?
+        i += 1u64
+    }
+    let img: Vec<u8> = w.build()?
+    let digest: u64 = zero_alloc_full_ntfs_walk(img.view_of())?
+    assert digest != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_lznt1_check(comp: [u8], expected: [u8]) -> bool fails { NtfsError } {
+    let out: [u8; 8192] = [0u8; 8192]
+    let n: u64 = lznt1_decompress_into(comp, mut out, NtfsLimits.default_limits())?
+    n == expected.len() && slice_eq(out[0u64..n], expected)
+}
+
+test "budget_zero_alloc_lznt1_decompress_into" {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(6000u64)
+    let i: u64 = 0u64
+    while i < 6000u64 {
+        raw.push((0x41u64 + (i % 9u64)).to_u8())
+        i += 1u64
+    }
+    let comp: Vec<u8> = lznt1_compress(raw.view_of())
+    assert zero_alloc_lznt1_check(comp.view_of(), raw.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_ntfs_writer_view_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let idx_opts: [u32; 3] = [1024u32, 2048u32, 4096u32]
+    for trial in 0u64..6u64 {
+        let cfg: NtfsWriterConfig = NtfsWriterConfig.default_ntfs()
+        cfg.index_block_size = idx_opts[t.pick(3u64)]
+        cfg.volume_serial = (t.pick(1_000_000u64) << 16u64) ^ (trial + 1u64)
+
+        let w: NtfsImageWriter = NtfsImageWriter.new(cfg)?
+        let large_dir: bool = t.pick(2u64) == 0u64
+        let _ = w.add_dir_with_options("/work", 0u32, large_dir, DEFAULT_NTFS_FILETIME)?
+
+        let nfiles: u64 = 1u64 + t.pick(6u64)
+        let payloads: Vec<Vec<u8>> = []
+        let fi: u64 = 0u64
+        while fi < nfiles {
+            let p: Vec<u8> = tape_bytes(mut t, 2800u64)
+            let path: str = "/work/file_$fi.bin"
+            let mode_pick: u64 = t.pick(3u64)
+            let place: DataPlacement = if mode_pick == 0u64 {
+                .Auto
+            } else if mode_pick == 1u64 {
+                .NonResident
+            } else {
+                .MultiRun
+            }
+            let _ = w.add_file_with_options(path, p.view_of(), FILE_ATTR_ARCHIVE, place, DEFAULT_NTFS_FILETIME)?
+            payloads.push(move p)
+            fi += 1u64
+        }
+
+        let img: Vec<u8> = w.build()?
+        let v: NtfsView = NtfsView.parse(img.view_of())?
+        assert v.boot.volume_serial_number == cfg.volume_serial
+        assert v.boot.index_block_size == cfg.index_block_size
+
+        let ci: u64 = 0u64
+        while ci < nfiles {
+            let path: str = "/work/file_$ci.bin"
+            let fref: FileRecordRef = v.lookup_path_str(path, true)?
+            let got: Vec<u8> = v.read_file(fref.record_number)?
+            assert slice_eq(got.view_of(), payloads[ci].view_of())
+            ci += 1u64
+        }
+    }
+}
+
+test "prop_data_run_encode_decode_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let count: u64 = 1u64 + t.pick(8u64)
+        let expected_lcn: Vec<u64> = []
+        let expected_len: Vec<u64> = []
+        let expected_sparse: Vec<bool> = []
+        let raw: Vec<u8> = []
+        let prev_lcn: u64 = 0u64
+
+        let i: u64 = 0u64
+        while i < count {
+            let clen: u64 = 1u64 + t.pick(500u64)
+            let sparse: bool = t.pick(4u64) == 0u64
+            if sparse {
+                encode_data_run(mut raw, clen, 0i64, true)?
+                expected_lcn.push(0u64)
+                expected_len.push(clen)
+                expected_sparse.push(true)
+            } else {
+                let target_lcn: u64 = 1u64 + t.pick(10_000u64)
+                if target_lcn == prev_lcn {
+                    target_lcn += 1u64
+                }
+                let delta: i64 = target_lcn.to_i64() - prev_lcn.to_i64()
+                encode_data_run(mut raw, clen, delta, false)?
+                prev_lcn = target_lcn
+                expected_lcn.push(target_lcn)
+                expected_len.push(clen)
+                expected_sparse.push(false)
+            }
+            i += 1u64
+        }
+        raw.push(0u8)
+
+        let it: DataRunIter = DataRunIter.new(raw.view_of(), 4096u32)
+        let j: u64 = 0u64
+        while j < count {
+            let .Some(dr) = it.next()? else { assert false; return () }
+            assert dr.is_sparse == expected_sparse[j]
+            assert dr.lcn == expected_lcn[j]
+            assert dr.clusters == expected_len[j]
+            j += 1u64
+        }
+        assert it.next()? is .None
+    }
+}
+
+test "prop_lznt1_compress_decompress_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let out_buf: [u8; 4600] = [0u8; 4600]
+    for trial in 0u64..2u64 {
+        let max_n: u64 = if trial == 0u64 { 4500u64 } else { 1024u64 }
+        let n: u64 = t.pick(max_n)
+        let src: Vec<u8> = Vec.with_capacity<u8>(n)
+        let alphabet: u64 = if t.pick(2u64) == 0u64 { 5u64 } else { 256u64 }
+        let i: u64 = 0u64
+        while i < n {
+            src.push(t.pick(alphabet).to_u8())
+            i += 1u64
+        }
+        let comp: Vec<u8> = lznt1_compress(src.view_of())
+        let dn: u64 = lznt1_decompress_into(comp.view_of(), mut out_buf, NtfsLimits.default_limits())?
+        assert dn == n && slice_eq(out_buf[0u64..dn], src.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests (Random Bytes, Mutated NTFS Images, Random LZNT1)
+// ---------------------------------------------------------------------------
+
+priv fn exercise_ntfs_no_trap(raw: [u8]) {
+    let limits: NtfsLimits = NtfsLimits {
+        max_decompressed_bytes: 65_536u64,
+        max_btree_depth: 8u32,
+        max_dir_entries: 64u64,
+        max_path_depth: 16u32,
+    }
+    let parsed: Result<NtfsView, NtfsError> = try NtfsView.parse_with_limits(raw, limits)
+    let .Ok(v) = parsed else { return () }
+
+    let _ = try v.read_volume_info()
+    let vnb: [u8; 128] = [0u8; 128]
+    let _ = try v.read_volume_name_into(mut vnb)
+
+    let rec_buf: [u8; 4096] = [0u8; 4096]
+    let node_buf: [u8; 4096] = [0u8; 4096]
+    let scratch: [u8; 1024] = [0u8; 1024]
+
+    let rh_res: Result<MftRecordHeader, NtfsError> = try v.read_mft_record_into(MFT_RECORD_ROOT_DIR, mut rec_buf)
+    let .Ok(rh) = rh_res else { return () }
+    let rsz: u64 = v.boot.file_record_size.to_u64()
+    if rsz > 4096u64 {
+        return ()
+    }
+    let di_res: Result<DirIndexView, NtfsError> = try find_dir_index(rec_buf[0u64..rsz], rh)
+    let .Ok(di) = di_res else { return () }
+    let it: DirBTreeIter = DirBTreeIter.new(v, di)
+    let steps: u32 = 0u32
+    while steps < 16u32 {
+        steps += 1u32
+        let next_r: Result<Option<DirEntryItem>, NtfsError> = try it.next(mut node_buf)
+        let .Ok(.Some(e)) = next_r else { break }
+        if !e.is_directory() {
+            let _ = try v.read_file_into(e.file_ref.record_number, mut scratch)
+        }
+    }
+    let _ = try v.lookup_path_str("/dir/a.txt", true)
+}
+
+test "fuzz_ntfs_random_mutated_and_lznt1_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tight: NtfsLimits = NtfsLimits {
+        max_decompressed_bytes: 4096u64,
+        max_btree_depth: 8u32,
+        max_dir_entries: 64u64,
+        max_path_depth: 16u32,
+    }
+    let lz_out: [u8; 4096] = [0u8; 4096]
+
+    // 1. Random arbitrary buffers -> 0 traps in both NtfsView and LZNT1.
+    for _ in 0u64..10u64 {
+        let raw: Vec<u8> = tape_bytes(mut t, 2048u64)
+        exercise_ntfs_no_trap(raw.view_of())
+        let _ = try lznt1_decompress_into(raw.view_of(), mut lz_out, tight)
+    }
+
+    // 2. Mutated & truncated valid NTFS images (with INDX + multi-run + sparse) -> 0 traps.
+    let cfg: NtfsWriterConfig = NtfsWriterConfig.default_ntfs()
+    cfg.index_block_size = 1024u32
+    let w: NtfsImageWriter = NtfsImageWriter.new(cfg)?
+    let _ = w.add_dir_with_options("/dir", 0u32, true, DEFAULT_NTFS_FILETIME)?
+    let _ = w.add_file("/dir/a.txt", "fuzz-target-payload")?
+    let _ = w.add_file_with_options("/multi.bin", pattern_vec(2200u64, 5u64, 1u64).view_of(), FILE_ATTR_ARCHIVE, .MultiRun, DEFAULT_NTFS_FILETIME)?
+    let base: Vec<u8> = w.build()?
+
+    for _ in 0u64..16u64 {
+        let mutated: Vec<u8> = base.clone()
+        let flips: u64 = 1u64 + t.pick(10u64)
+        let k: u64 = 0u64
+        while k < flips {
+            let pos: u64 = t.pick(mutated.len())
+            mutated[pos] = t.pick(256u64).to_u8()
+            k += 1u64
+        }
+        if t.pick(3u64) == 0u64 {
+            let cut: u64 = t.pick(mutated.len())
+            exercise_ntfs_no_trap(mutated.view_of()[0u64..cut])
+        } else {
+            exercise_ntfs_no_trap(mutated.view_of())
+        }
+    }
+}

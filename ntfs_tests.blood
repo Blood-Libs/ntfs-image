@@ -1,0 +1,733 @@
+/// Comprehensive unit & integration test suite for `ntfs_image`:
+/// Boot Sector / BPB, MFT `"FILE"` + USA fixups, `FileRecordRef`, `DataRunIter`,
+/// `$STANDARD_INFORMATION`, `$FILE_NAME` UTF-16LE Unicode, `$VOLUME_NAME`, `$VOLUME_INFORMATION`,
+/// `$ATTRIBUTE_LIST`, LZNT1 compression/decompression & anti-zip-bomb limits,
+/// `$INDEX_ROOT` + `$INDEX_ALLOCATION` `"INDX"` B-tree traversal, `lookup_path`,
+/// resident / non-resident multi-run / sparse / compressed file reads, and `NtfsImageWriter`.
+namespace ntfs_image
+
+priv fn make_valid_vbr(
+    bps: u16,
+    spc: u8,
+    total_sectors: u64,
+    mft_lcn: u64,
+    mft_mirr_lcn: u64,
+    fr_raw: i8,
+    idx_raw: i8,
+    serial: u64,
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(512u64)
+    let out: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    let s: [u8] = out.items.slice_mut(0u64, 512u64)
+    s[0u64] = 0xEBu8
+    s[1u64] = 0x52u8
+    s[2u64] = 0x90u8
+    // "NTFS    "
+    s[3u64] = 0x4Eu8
+    s[4u64] = 0x54u8
+    s[5u64] = 0x46u8
+    s[6u64] = 0x53u8
+    s[7u64] = 0x20u8
+    s[8u64] = 0x20u8
+    s[9u64] = 0x20u8
+    s[10u64] = 0x20u8
+    store_u16_le(mut s, 0x0Bu64, bps)
+    s[0x0Du64] = spc
+    s[0x15u64] = 0xF8u8
+    store_u64_le(mut s, 0x28u64, total_sectors)
+    store_u64_le(mut s, 0x30u64, mft_lcn)
+    store_u64_le(mut s, 0x38u64, mft_mirr_lcn)
+    s[0x40u64] = fr_raw.to_u8()
+    s[0x44u64] = idx_raw.to_u8()
+    store_u64_le(mut s, 0x48u64, serial)
+    s[510u64] = 0x55u8
+    s[511u64] = 0xAAu8
+    out
+}
+
+priv fn pattern_vec(n: u64, mul: u64, add: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(((i * mul + add) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. VBR / BPB Boot Sector Tests
+// ---------------------------------------------------------------------------
+
+test "boot_sector_512b_and_negative_record_sizes" {
+    let vbr: Vec<u8> = make_valid_vbr(
+        512u16, 2u8, 1024u64, 4u64, 50u64, -10i8, -12i8, 0x1122_3344_5566_7788u64,
+    )
+    let bs: BootSector = BootSector.parse(vbr.view_of())?
+    assert bs.bytes_per_sector == 512u16
+    assert bs.sectors_per_cluster == 2u16
+    assert bs.cluster_size == 1024u32
+    assert bs.total_sectors == 1024u64
+    assert bs.volume_size == 524_288u64
+    assert bs.mft_lcn == 4u64
+    assert bs.mft_mirror_lcn == 50u64
+    assert bs.mft_offset == 4096u64
+    assert bs.clusters_per_file_record_raw == -10i8
+    assert bs.file_record_size == 1024u32
+    assert bs.clusters_per_index_block_raw == -12i8
+    assert bs.index_block_size == 4096u32
+    assert bs.volume_serial_number == 0x1122_3344_5566_7788u64
+}
+
+test "boot_sector_4096b_positive_and_large_cluster_sizes" {
+    let vbr: Vec<u8> = make_valid_vbr(
+        4096u16, 1u8, 512u64, 2u64, 16u64, 1i8, 1i8, 0xCAFE_BABE_0000_0001u64,
+    )
+    let bs: BootSector = BootSector.parse(vbr.view_of())?
+    assert bs.bytes_per_sector == 4096u16
+    assert bs.cluster_size == 4096u32
+    assert bs.file_record_size == 4096u32
+    assert bs.index_block_size == 4096u32
+    assert bs.mft_offset == 8192u64
+
+    // Large cluster encoding: sectors_per_cluster = 0xF8 (-8i8 -> 2^8 = 256 sectors * 512B = 128 KiB).
+    let vbr_big: Vec<u8> = make_valid_vbr(
+        512u16, 0xF8u8, 100_000u64, 1u64, 2u64, -10i8, -12i8, 7u64,
+    )
+    let bs_big: BootSector = BootSector.parse(vbr_big.view_of())?
+    assert bs_big.sectors_per_cluster == 256u16
+    assert bs_big.cluster_size == 131_072u32
+    assert bs_big.file_record_size == 1024u32
+    assert bs_big.index_block_size == 4096u32
+}
+
+test "boot_sector_rejects_corrupt_fields" {
+    let base: Vec<u8> = make_valid_vbr(512u16, 2u8, 512u64, 1u64, 2u64, -10i8, 4i8, 1u64)
+
+    // Truncated
+    let r_trunc: Result<BootSector, NtfsError> = try BootSector.parse(base.view_of()[0u64..100u64])
+    assert r_trunc is .Err(.Truncated { .. })
+
+    // Bad OEM ID
+    let bad_oem: Vec<u8> = base.clone()
+    bad_oem[3u64] = 0x46u8 // "FTFS    "
+    let r_oem: Result<BootSector, NtfsError> = try BootSector.parse(bad_oem.view_of())
+    assert r_oem is .Err(.InvalidOemId)
+
+    // Bad 0x55AA signature
+    let bad_sig: Vec<u8> = base.clone()
+    bad_sig[511u64] = 0xABu8
+    let r_sig: Result<BootSector, NtfsError> = try BootSector.parse(bad_sig.view_of())
+    assert r_sig is .Err(.InvalidBootSignature { .. })
+
+    // Bad bytes_per_sector (256 and 768)
+    let bad_bps: Vec<u8> = base.clone()
+    store_u16_le(mut bad_bps.items.slice_mut(0u64, 512u64), 0x0Bu64, 256u16)
+    let r_bps: Result<BootSector, NtfsError> = try BootSector.parse(bad_bps.view_of())
+    assert r_bps is .Err(.InvalidBytesPerSector { .. })
+
+    // Bad sectors_per_cluster (3)
+    let bad_spc: Vec<u8> = base.clone()
+    bad_spc[0x0Du64] = 3u8
+    let r_spc: Result<BootSector, NtfsError> = try BootSector.parse(bad_spc.view_of())
+    assert r_spc is .Err(.InvalidSectorsPerCluster { .. })
+
+    // Bad mft_lcn = 0
+    let bad_mft: Vec<u8> = base.clone()
+    store_u64_le(mut bad_mft.items.slice_mut(0u64, 512u64), 0x30u64, 0u64)
+    let r_mft: Result<BootSector, NtfsError> = try BootSector.parse(bad_mft.view_of())
+    assert r_mft is .Err(.InvalidMftLcn { .. })
+
+    // Bad clusters_per_file_record (-9 and 0)
+    let bad_fr: Vec<u8> = base.clone()
+    bad_fr[0x40u64] = (-9i8).to_u8()
+    let r_fr: Result<BootSector, NtfsError> = try BootSector.parse(bad_fr.view_of())
+    assert r_fr is .Err(.InvalidRecordSize { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 2. MFT Record & USA Fixup Array Tests
+// ---------------------------------------------------------------------------
+
+test "mft_usa_fixup_roundtrip_1024b_and_4096b" {
+    // 1024B record with distinct non-zero bytes at sector tails 510..512 and 1022..1024.
+    let buf: [u8; 1024] = [0u8; 1024]
+    buf[0u64] = 0x46u8
+    buf[1u64] = 0x49u8
+    buf[2u64] = 0x4Cu8
+    buf[3u64] = 0x45u8
+    buf[510u64] = 0x12u8
+    buf[511u64] = 0x34u8
+    buf[1022u64] = 0x56u8
+    buf[1023u64] = 0x78u8
+
+    let cnt: u16 = encode_usa_fixups(mut buf, 1024u64, 48u16, 0xA55Au16)?
+    assert cnt == 3u16
+    // Sector tails must now hold USN 0xA55A.
+    assert load_u16_le(buf, 510u64) == 0xA55Au16
+    assert load_u16_le(buf, 1022u64) == 0xA55Au16
+    // Saved originals live at USA + 2 and USA + 4.
+    assert buf[50u64] == 0x12u8 && buf[51u64] == 0x34u8
+    assert buf[52u64] == 0x56u8 && buf[53u64] == 0x78u8
+
+    apply_usa_fixups(mut buf, 1024u64)?
+    assert buf[510u64] == 0x12u8 && buf[511u64] == 0x34u8
+    assert buf[1022u64] == 0x56u8 && buf[1023u64] == 0x78u8
+
+    // 4096B record (8 sectors -> usa_count == 9).
+    let buf4k: [u8; 4096] = [0u8; 4096]
+    let k: u64 = 0u64
+    while k < 8u64 {
+        buf4k[k * 512u64 + 510u64] = (0xC0u64 + k).to_u8()
+        buf4k[k * 512u64 + 511u64] = (0xD0u64 + k).to_u8()
+        k += 1u64
+    }
+    let cnt4: u16 = encode_usa_fixups(mut buf4k, 4096u64, 48u16, 0x1337u16)?
+    assert cnt4 == 9u16
+    apply_usa_fixups(mut buf4k, 4096u64)?
+    let j: u64 = 0u64
+    while j < 8u64 {
+        assert buf4k[j * 512u64 + 510u64] == (0xC0u64 + j).to_u8()
+        assert buf4k[j * 512u64 + 511u64] == (0xD0u64 + j).to_u8()
+        j += 1u64
+    }
+}
+
+test "mft_usa_fixup_rejects_corrupt_tail_and_bad_magic" {
+    let buf: [u8; 1024] = [0u8; 1024]
+    buf[0u64] = 0x46u8
+    buf[1u64] = 0x49u8
+    buf[2u64] = 0x4Cu8
+    buf[3u64] = 0x45u8
+    let _ = encode_usa_fixups(mut buf, 1024u64, 48u16, 0x0042u16)?
+
+    // Corrupt sector 1 tail -> UsaMismatch.
+    buf[1022u64] = 0xFFu8
+    let res: Result<(), NtfsError> = try apply_usa_fixups(mut buf, 1024u64)
+    assert res is .Err(.UsaMismatch { sector: 1u16, .. })
+
+    // Bad usa_count = 0 -> InvalidUsaBounds.
+    store_u16_le(mut buf, 6u64, 0u16)
+    let res2: Result<(), NtfsError> = try apply_usa_fixups(mut buf, 1024u64)
+    assert res2 is .Err(.InvalidUsaBounds { .. })
+
+    // Bad magic on parse_mft_record_into -> InvalidRecordMagic.
+    buf[0u64] = 0x42u8 // "BILE"
+    let out: [u8; 1024] = [0u8; 1024]
+    let res3: Result<MftRecordHeader, NtfsError> = try parse_mft_record_into(buf, 5u64, mut out)
+    assert res3 is .Err(.InvalidRecordMagic { expected_file: true })
+}
+
+test "file_record_ref_48bit_and_16bit_roundtrip" {
+    let r: FileRecordRef = FileRecordRef {
+        record_number: 0x0000_BEEF_1234_5678u64,
+        sequence_number: 0xCAFEu16,
+    }
+    let packed: u64 = r.to_u64()
+    assert packed == 0xCAFE_BEEF_1234_5678u64
+    let r2: FileRecordRef = FileRecordRef.from_u64(packed)
+    assert r2 == r
+}
+
+// ---------------------------------------------------------------------------
+// 3. DataRunIter Tests (Positive, Negative, Multi-Run, Sparse, Corrupt)
+// ---------------------------------------------------------------------------
+
+test "data_runs_positive_negative_multi_run_and_sparse" {
+    let runs: Vec<u8> = []
+    // Run 0: 3 clusters @ LCN 100 (delta = +100)
+    encode_data_run(mut runs, 3u64, 100i64, false)?
+    // Run 1: 5 sparse clusters (prev_lcn stays 100)
+    encode_data_run(mut runs, 5u64, 0i64, true)?
+    // Run 2: 2 clusters @ LCN 40 (delta = -60)
+    encode_data_run(mut runs, 2u64, -60i64, false)?
+    // Run 3: 300 clusters @ LCN 296 (delta = +256, 2-byte length & 2-byte offset)
+    encode_data_run(mut runs, 300u64, 256i64, false)?
+    // Run 4: 1 cluster @ LCN 168 (delta = -128, exact 1-byte signed boundary!)
+    encode_data_run(mut runs, 1u64, -128i64, false)?
+    runs.push(0u8)
+
+    let it: DataRunIter = DataRunIter.new(runs.view_of(), 1024u32)
+    let .Some(r0) = it.next()? else { assert false; return () }
+    assert !r0.is_sparse && r0.lcn == 100u64 && r0.clusters == 3u64 && r0.byte_len == 3072u64
+
+    let .Some(r1) = it.next()? else { assert false; return () }
+    assert r1.is_sparse && r1.lcn == 0u64 && r1.clusters == 5u64 && r1.byte_len == 5120u64
+
+    let .Some(r2) = it.next()? else { assert false; return () }
+    assert !r2.is_sparse && r2.lcn == 40u64 && r2.clusters == 2u64 && r2.byte_len == 2048u64
+
+    let .Some(r3) = it.next()? else { assert false; return () }
+    assert !r3.is_sparse && r3.lcn == 296u64 && r3.clusters == 300u64
+
+    let .Some(r4) = it.next()? else { assert false; return () }
+    assert !r4.is_sparse && r4.lcn == 168u64 && r4.clusters == 1u64
+
+    assert it.next()? is .None
+}
+
+test "data_runs_rejects_invalid_headers_and_underflow" {
+    // len_bytes == 0 with off_bytes == 1 (header 0x10)
+    let bad1: [u8; 3] = [0x10u8, 0x05u8, 0x00u8]
+    let it1: DataRunIter = DataRunIter.new(bad1, 1024u32)
+    assert (try it1.next()) is .Err(.InvalidDataRunHeader { .. })
+
+    // len_bytes == 9 (header 0x19)
+    let bad2: [u8; 2] = [0x19u8, 0x01u8]
+    let it2: DataRunIter = DataRunIter.new(bad2, 1024u32)
+    assert (try it2.next()) is .Err(.InvalidDataRunHeader { .. })
+
+    // Negative delta underflowing LCN 0 (header 0x11: 1B len=2, 1B off=-5 = 0xFB)
+    let bad3: [u8; 4] = [0x11u8, 0x02u8, 0xFBu8, 0x00u8]
+    let it3: DataRunIter = DataRunIter.new(bad3, 1024u32)
+    assert (try it3.next()) is .Err(.InvalidDataRunLcn { .. })
+
+    // Zero cluster count (header 0x11: len=0, off=5)
+    let bad4: [u8; 4] = [0x11u8, 0x00u8, 0x05u8, 0x00u8]
+    let it4: DataRunIter = DataRunIter.new(bad4, 1024u32)
+    assert (try it4.next()) is .Err(.InvalidDataRunHeader { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Core Typed Attribute Decoders
+// ---------------------------------------------------------------------------
+
+test "attributes_standard_info_ntfs1_and_ntfs3" {
+    let unix_ts: u64 = 1_735_689_600u64 // 2025-01-01T00:00:00Z
+    let ft: u64 = unix_secs_to_filetime(unix_ts)
+    assert filetime_to_unix_secs(ft) == unix_ts.to_i64()
+
+    let p72: Vec<u8> = build_std_info_payload(ft, FILE_ATTR_READ_ONLY | FILE_ATTR_ARCHIVE)
+    store_u32_le(mut p72.items.slice_mut(0u64, 72u64), 48u64, 42u32) // owner_id
+    store_u32_le(mut p72.items.slice_mut(0u64, 72u64), 52u64, 257u32) // security_id
+    store_u64_le(mut p72.items.slice_mut(0u64, 72u64), 64u64, 9999u64) // usn
+
+    let si3: StandardInformation = StandardInformation.parse(p72.view_of())?
+    assert si3.created == ft && si3.modified == ft && si3.accessed == ft
+    assert si3.file_attributes == (FILE_ATTR_READ_ONLY | FILE_ATTR_ARCHIVE)
+    assert si3.has_ntfs3 && si3.owner_id == 42u32 && si3.security_id == 257u32 && si3.usn == 9999u64
+
+    let si1: StandardInformation = StandardInformation.parse(p72.view_of()[0u64..48u64])?
+    assert !si1.has_ntfs3 && si1.created == ft
+
+    assert (try StandardInformation.parse(p72.view_of()[0u64..47u64])) is .Err(.InvalidStructuredValue { .. })
+}
+
+test "attributes_file_name_utf16le_unicode_and_namespaces" {
+    // Includes ASCII, accented Latin, Greek, CJK, and a 4-byte UTF-8 supplementary emoji (surrogate pair!).
+    let orig: str = "café-αβγ-数据-🚀.txt"
+    let u16_bytes: Vec<u8> = utf8_to_utf16le_vec(orig)
+    let parent: FileRecordRef = FileRecordRef { record_number: 5u64, sequence_number: 5u16 }
+    let pay: Vec<u8> = build_file_name_payload(
+        parent, DEFAULT_NTFS_FILETIME, 4096u64, 1234u64, FILE_ATTR_ARCHIVE, .Posix, u16_bytes.view_of(),
+    )
+
+    let fn_attr: FileNameAttr = FileNameAttr.parse(pay.view_of())?
+    assert fn_attr.parent_ref == parent
+    assert fn_attr.allocated_size == 4096u64
+    assert fn_attr.data_size == 1234u64
+    assert fn_attr.file_namespace == .Posix
+    assert !fn_attr.is_directory()
+    assert fn_attr.name_eq_utf8(orig, false)
+    assert fn_attr.name_eq_utf8("CAFÉ-αβγ-数据-🚀.TXT", true)
+
+    let out: [u8; 128] = [0u8; 128]
+    let n: u64 = fn_attr.name_utf8_into(mut out)?
+    assert slice_eq(out[0u64..n], orig)
+
+    // Test all valid namespaces + rejection of invalid namespace 4.
+    assert FileNamespace.from_u8(0u8)? == .Posix
+    assert FileNamespace.from_u8(1u8)? == .Win32
+    assert FileNamespace.from_u8(2u8)? == .Dos
+    assert FileNamespace.from_u8(3u8)? == .Win32AndDos
+    assert (try FileNamespace.from_u8(4u8)) is .Err(.InvalidFileNamespace { raw: 4u8 })
+}
+
+test "attributes_volume_and_attribute_list" {
+    let vn_raw: Vec<u8> = utf8_to_utf16le_vec("NTFS_VOL_α")
+    let vn: VolumeNameAttr = VolumeNameAttr.parse(vn_raw.view_of())?
+    let nb: [u8; 64] = [0u8; 64]
+    let n: u64 = vn.name_utf8_into(mut nb)?
+    assert slice_eq(nb[0u64..n], "NTFS_VOL_α")
+
+    let vi_raw: [u8; 12] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 1u8, 0x01u8, 0x00u8]
+    let vi: VolumeInformationAttr = VolumeInformationAttr.parse(vi_raw)?
+    assert vi.major_version == 3u8 && vi.minor_version == 1u8 && vi.flags == VOL_FLAG_IS_DIRTY
+
+    // Build a 2-entry $ATTRIBUTE_LIST payload (one unnamed 32B entry + one named "$I30" 40B entry).
+    let al: Vec<u8> = []
+    // Entry 0: $STANDARD_INFORMATION (0x10), len 32, name_len 0, name_off 26, lowest_vcn 0, ref (5,5), id 0
+    append_u32_le(mut al, ATTR_STANDARD_INFORMATION)
+    append_u16_le(mut al, 32u16)
+    al.push(0u8)
+    al.push(26u8)
+    append_u64_le(mut al, 0u64)
+    append_u64_le(mut al, FileRecordRef { record_number: 5u64, sequence_number: 5u16 }.to_u64())
+    append_u16_le(mut al, 0u16)
+    append_zeros(mut al, 6u64)
+    // Entry 1: $INDEX_ALLOCATION (0xA0), len 40, name "$I30" (4 chars = 8 bytes @ off 26)
+    let i30: Vec<u8> = utf8_to_utf16le_vec("$$I30")
+    append_u32_le(mut al, ATTR_INDEX_ALLOCATION)
+    append_u16_le(mut al, 40u16)
+    al.push(4u8)
+    al.push(26u8)
+    append_u64_le(mut al, 4u64)
+    append_u64_le(mut al, FileRecordRef { record_number: 22u64, sequence_number: 1u16 }.to_u64())
+    append_u16_le(mut al, 3u16)
+    append_slice(mut al, i30.view_of())
+    append_zeros(mut al, 6u64)
+
+    let it: AttributeListIter = AttributeListIter.new(al.view_of())
+    let .Some(e0) = it.next()? else { assert false; return () }
+    assert e0.attr_type == .StandardInformation && e0.file_ref.record_number == 5u64
+    let .Some(e1) = it.next()? else { assert false; return () }
+    assert e1.attr_type == .IndexAllocation && e1.lowest_vcn == 4i64 && e1.file_ref.record_number == 22u64
+    assert utf16le_eq_utf8(e1.name_utf16le, "$$I30", false)
+    assert it.next()? is .None
+}
+
+// ---------------------------------------------------------------------------
+// 5. LZNT1 Decompression & Anti-Zip-Bomb Tests
+// ---------------------------------------------------------------------------
+
+test "lznt1_split_bits_and_known_overlapping_rle_vector" {
+    // Verify exact MS-XCA dynamic displacement/length bit split boundaries.
+    assert lznt1_split_bits(1u64) == (4u32, 12u32)
+    assert lznt1_split_bits(16u64) == (4u32, 12u32)
+    assert lznt1_split_bits(17u64) == (5u32, 11u32)
+    assert lznt1_split_bits(32u64) == (5u32, 11u32)
+    assert lznt1_split_bits(33u64) == (6u32, 10u32)
+    assert lznt1_split_bits(64u64) == (6u32, 10u32)
+    assert lznt1_split_bits(65u64) == (7u32, 9u32)
+    assert lznt1_split_bits(2048u64) == (11u32, 5u32)
+    assert lznt1_split_bits(2049u64) == (12u32, 4u32)
+    assert lznt1_split_bits(4096u64) == (12u32, 4u32)
+
+    // Hand-constructed LZNT1 compressed chunk for "ABCABCABCABC" (12 bytes):
+    // flags = 0x08 (bit 0..2 literals 'A','B','C'; bit 3 copy token with dist=3, len=9).
+    // At written_in_chunk = 3: disp_bits = 4, len_bits = 12.
+    // token = ((3 - 1) << 12) | (9 - 3) = 0x2006.
+    // chunk payload = [0x08, 'A', 'B', 'C', 0x06, 0x20] (6 bytes -> header = 0xB000 | 5 = 0xB005).
+    let wire: [u8; 10] = [
+        0x05u8, 0xB0u8,
+        0x08u8, 0x41u8, 0x42u8, 0x43u8, 0x06u8, 0x20u8,
+        0x00u8, 0x00u8,
+    ]
+    let out: [u8; 32] = [0u8; 32]
+    let n: u64 = lznt1_decompress_into(wire, mut out, NtfsLimits.default_limits())?
+    assert n == 12u64
+    assert slice_eq(out[0u64..n], "ABCABCABCABC")
+
+    // Raw uncompressed chunk (header = 0x3004 => 5 raw bytes "HELLO").
+    let raw_wire: [u8; 9] = [0x04u8, 0x30u8, 0x48u8, 0x45u8, 0x4Cu8, 0x4Cu8, 0x4Fu8, 0x00u8, 0x00u8]
+    let n2: u64 = lznt1_decompress_into(raw_wire, mut out, NtfsLimits.default_limits())?
+    assert n2 == 5u64 && slice_eq(out[0u64..n2], "HELLO")
+}
+
+test "lznt1_multichunk_roundtrip_and_anti_zip_bomb" {
+    // 10 KiB payload spanning 3 LZNT1 chunks (compressible + pseudo-random mixed).
+    let src: Vec<u8> = Vec.with_capacity<u8>(10_000u64)
+    let i: u64 = 0u64
+    while i < 10_000u64 {
+        if i < 4500u64 {
+            src.push((0x41u64 + (i % 13u64)).to_u8())
+        } else if i < 8200u64 {
+            src.push(((i * 197u64 + 31u64) & 0xFFu64).to_u8())
+        } else {
+            src.push(0x5Au8)
+        }
+        i += 1u64
+    }
+    let comp: Vec<u8> = lznt1_compress(src.view_of())
+    assert comp.len() < src.len()
+
+    let dec: Vec<u8> = lznt1_decompress(comp.view_of(), NtfsLimits.default_limits())?
+    assert slice_eq(dec.view_of(), src.view_of())
+
+    // Anti-zip-bomb limit: cap at 2048 bytes -> must reject cleanly with DecompressedLimitExceeded.
+    let tight: NtfsLimits = NtfsLimits.default_limits()
+    tight.max_decompressed_bytes = 2048u64
+    let r_bomb: Result<Vec<u8>, NtfsError> = try lznt1_decompress(comp.view_of(), tight)
+    assert r_bomb is .Err(.DecompressedLimitExceeded { limit: 2048u64 })
+
+    // Invalid signature nibble (0x9002 has sig=1, not 3).
+    let bad_sig: [u8; 5] = [0x02u8, 0x90u8, 0x00u8, 0x41u8, 0x42u8]
+    assert (try lznt1_decompress(bad_sig, NtfsLimits.default_limits())) is .Err(.Lznt1InvalidSignature { .. })
+
+    // Invalid back-reference at chunk start (written_in_chunk == 0).
+    let bad_br: [u8; 5] = [0x02u8, 0xB0u8, 0x01u8, 0x00u8, 0x00u8]
+    assert (try lznt1_decompress(bad_br, NtfsLimits.default_limits())) is .Err(.Lznt1InvalidBackref { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 6. NtfsImageWriter + NtfsView Full Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+test "writer_roundtrip_volume_dirs_and_resident_files" {
+    let cfg: NtfsWriterConfig = NtfsWriterConfig.default_ntfs()
+    cfg.volume_label = "CORP_NTFS"
+    cfg.volume_serial = 0xDEAD_BEEF_1234_5678u64
+    let w: NtfsImageWriter = NtfsImageWriter.new(cfg)?
+
+    let _ = w.add_dir("/etc")?
+    let _ = w.add_dir("/etc/conf")?
+    let _ = w.add_file("/README.txt", "hello ntfs_image\n")?
+    let _ = w.add_file("/etc/empty.bin", [])?
+    let _ = w.add_file("/etc/conf/app.ini", "mode=fast\nthreads=8\n")?
+    let img: Vec<u8> = w.build()?
+
+    let v: NtfsView = NtfsView.parse(img.view_of())?
+    assert v.boot.volume_serial_number == 0xDEAD_BEEF_1234_5678u64
+
+    let vi: VolumeInformationAttr = v.read_volume_info()?
+    assert vi.major_version == 3u8 && vi.minor_version == 1u8
+
+    let vname_buf: [u8; 64] = [0u8; 64]
+    let .Some(vn_len) = v.read_volume_name_into(mut vname_buf)? else { assert false; return () }
+    assert slice_eq(vname_buf[0u64..vn_len], "CORP_NTFS")
+
+    // Path lookup: case-insensitive and case-sensitive.
+    let r_ref: FileRecordRef = v.lookup_path_str("/readme.TXT", true)?
+    let r_bytes: Vec<u8> = v.read_file(r_ref.record_number)?
+    assert slice_eq(r_bytes.view_of(), "hello ntfs_image\n")
+    assert (try v.lookup_path_str("/readme.TXT", false)) is .Err(.NotFound)
+    assert v.lookup_path_str("/README.txt", false)?.record_number == r_ref.record_number
+
+    let app_ref: FileRecordRef = v.lookup_path_str("/etc/conf/app.ini", false)?
+    let app_bytes: Vec<u8> = v.read_file(app_ref.record_number)?
+    assert slice_eq(app_bytes.view_of(), "mode=fast\nthreads=8\n")
+
+    let emp_ref: FileRecordRef = v.lookup_path_str("/etc/empty.bin", true)?
+    let emp_bytes: Vec<u8> = v.read_file(emp_ref.record_number)?
+    assert emp_bytes.len() == 0u64
+
+    let root_entries: Vec<DirEntryOwned> = v.list_dir(MFT_RECORD_ROOT_DIR)?
+    assert root_entries.len() == 2u64
+    assert root_entries[0u64].name == "etc" && root_entries[0u64].is_directory
+    assert root_entries[1u64].name == "README.txt" && !root_entries[1u64].is_directory
+}
+
+test "writer_roundtrip_non_resident_multi_run_negative_delta" {
+    let w: NtfsImageWriter = NtfsImageWriter.new(NtfsWriterConfig.default_ntfs())?
+    let payload: Vec<u8> = pattern_vec(5500u64, 37u64, 11u64)
+    let rec_num: u64 = w.add_file_with_options(
+        "/fragmented.bin", payload.view_of(), FILE_ATTR_ARCHIVE, .MultiRun, DEFAULT_NTFS_FILETIME,
+    )?
+    let img: Vec<u8> = w.build()?
+
+    let v: NtfsView = NtfsView.parse(img.view_of())?
+    let rec: MftRecordBuf = v.read_mft_record(rec_num)?
+    let .Some(data_attr) = find_unnamed_data_attr(rec.as_bytes(), rec.header)? else {
+        assert false
+        return ()
+    }
+    assert !data_attr.is_resident()
+    assert data_attr.data_size == 5500u64
+
+    // Confirm multi-run layout with a negative LCN jump (run1.lcn < run0.lcn).
+    let dit: DataRunIter = data_attr.data_runs(v.boot.cluster_size)?
+    let .Some(d0) = dit.next()? else { assert false; return () }
+    let .Some(d1) = dit.next()? else { assert false; return () }
+    assert !d0.is_sparse && !d1.is_sparse && d1.lcn < d0.lcn
+    assert dit.next()? is .None
+
+    let got: Vec<u8> = v.read_file(rec_num)?
+    assert slice_eq(got.view_of(), payload.view_of())
+
+    // Verify ranged reads crossing the run boundary (cluster 3 = byte 3072).
+    let slice_buf: [u8; 500] = [0u8; 500]
+    let nr: u64 = v.read_attr_range_into(data_attr, 2900u64, mut slice_buf)?
+    assert nr == 500u64
+    assert slice_eq(slice_buf[0u64..500u64], payload.view_of()[2900u64..3400u64])
+}
+
+test "writer_roundtrip_sparse_file_holes" {
+    let w: NtfsImageWriter = NtfsImageWriter.new(NtfsWriterConfig.default_ntfs())?
+    let seg1: Vec<u8> = pattern_vec(600u64, 13u64, 5u64)
+    let seg2: Vec<u8> = pattern_vec(1200u64, 29u64, 7u64)
+    let segs: Vec<NtfsSparseSegment> = [
+        NtfsSparseSegment { vcn: 2u64, data: seg1.clone() },
+        NtfsSparseSegment { vcn: 5u64, data: seg2.clone() },
+    ]
+    let logical_size: u64 = 8000u64 // clusters 0..1 hole, 2 data, 3..4 hole, 5..6 data, 7 tail hole
+    let rec_num: u64 = w.add_sparse_file(
+        "/sparse.dat", logical_size, move segs, FILE_ATTR_ARCHIVE, DEFAULT_NTFS_FILETIME,
+    )?
+    let img: Vec<u8> = w.build()?
+
+    let v: NtfsView = NtfsView.parse(img.view_of())?
+    let got: Vec<u8> = v.read_file(rec_num)?
+    assert got.len() == logical_size
+
+    // Verify hole bytes [0..2048] are zero, seg1 at [2048..2648], hole [2648..5120] zero,
+    // seg2 at [5120..6320], trailing [6320..8000] zero.
+    let i: u64 = 0u64
+    while i < logical_size {
+        let want: u8 = if i >= 2048u64 && i < 2648u64 {
+            seg1[i - 2048u64]
+        } else if i >= 5120u64 && i < 6320u64 {
+            seg2[i - 5120u64]
+        } else {
+            0u8
+        }
+        assert got[i] == want
+        i += 1u64
+    }
+}
+
+test "writer_roundtrip_compressed_lznt1_file" {
+    let w: NtfsImageWriter = NtfsImageWriter.new(NtfsWriterConfig.default_ntfs())?
+    // 12,000 bytes of compressible text-like structured data.
+    let payload: Vec<u8> = Vec.with_capacity<u8>(12_000u64)
+    let i: u64 = 0u64
+    while i < 12_000u64 {
+        payload.push((0x30u64 + ((i / 7u64 + i % 11u64) % 40u64)).to_u8())
+        i += 1u64
+    }
+    let rec_num: u64 = w.add_compressed_file(
+        "/compressed.log", payload.view_of(), FILE_ATTR_ARCHIVE, DEFAULT_NTFS_FILETIME,
+    )?
+    let img: Vec<u8> = w.build()?
+
+    let v: NtfsView = NtfsView.parse(img.view_of())?
+    let rec: MftRecordBuf = v.read_mft_record(rec_num)?
+    let .Some(da) = find_unnamed_data_attr(rec.as_bytes(), rec.header)? else {
+        assert false
+        return ()
+    }
+    assert da.is_compressed() && da.compression_unit == 4u8
+
+    let got: Vec<u8> = v.read_file(rec_num)?
+    assert slice_eq(got.view_of(), payload.view_of())
+}
+
+test "writer_roundtrip_large_directory_indx_btree_multi_block" {
+    let cfg: NtfsWriterConfig = NtfsWriterConfig.default_ntfs()
+    // 1024B INDX blocks force multiple leaf INDX blocks + promoted separator keys in $INDEX_ROOT!
+    cfg.index_block_size = 1024u32
+    let w: NtfsImageWriter = NtfsImageWriter.new(cfg)?
+    let big_dir: u64 = w.add_dir_with_options("/many", 0u32, true, DEFAULT_NTFS_FILETIME)?
+
+    // Add 45 files in non-sorted insertion order to verify NTFS B-tree sorting & multi-block split.
+    let k: u64 = 45u64
+    while k > 0u64 {
+        k -= 1u64
+        let fname: str = if k < 10u64 { "/many/item_0$k.dat" } else { "/many/item_$k.dat" }
+        let body: [u8; 4] = [k.to_u8(), (k + 1u64).to_u8(), (k + 2u64).to_u8(), 0x7Eu8]
+        let _ = w.add_file(fname, body)?
+    }
+    let img: Vec<u8> = w.build()?
+
+    let v: NtfsView = NtfsView.parse(img.view_of())?
+    let rec: MftRecordBuf = v.read_mft_record(big_dir)?
+    let dir_idx: DirIndexView = find_dir_index(rec.as_bytes(), rec.header)?
+    assert dir_idx.root_header.is_large_index()
+    assert dir_idx.has_allocation
+    // 45 entries of ~112B each = ~5040B => must span >= 5 1024B INDX blocks!
+    assert dir_idx.alloc_data_size >= 4096u64
+
+    let entries: Vec<DirEntryOwned> = v.list_dir(big_dir)?
+    assert entries.len() == 45u64
+    // Verify strict ascending sorted order AND every lookup_path resolves + reads exact content.
+    let i: u64 = 0u64
+    while i < 45u64 {
+        let want_name: str = if i < 10u64 { "item_0$i.dat" } else { "item_$i.dat" }
+        assert entries[i].name == want_name
+        let full_path: str = "/MANY/$want_name"
+        let fref: FileRecordRef = v.lookup_path_str(full_path, true)?
+        assert fref.record_number == entries[i].record_number
+        let fbytes: Vec<u8> = v.read_file(fref.record_number)?
+        assert fbytes.len() == 4u64 && fbytes[0u64] == i.to_u8()
+        i += 1u64
+    }
+}
+
+test "writer_roundtrip_unicode_filenames_and_case_sensitivity" {
+    let w: NtfsImageWriter = NtfsImageWriter.new(NtfsWriterConfig.default_ntfs())?
+    let _ = w.add_dir("/relatórios")?
+    let _ = w.add_file("/relatórios/café-2026.txt", "cappuccino")?
+    let _ = w.add_file("/relatórios/αβγ-数据.bin", "greek-cjk")?
+    let img: Vec<u8> = w.build()?
+
+    let v: NtfsView = NtfsView.parse(img.view_of())?
+    let r1: FileRecordRef = v.lookup_path_str("/RELATÓRIOS/CAFÉ-2026.TXT", true)?
+    assert slice_eq(v.read_file(r1.record_number)?.view_of(), "cappuccino")
+    assert (try v.lookup_path_str("/RELATÓRIOS/CAFÉ-2026.TXT", false)) is .Err(.NotFound)
+
+    let r2: FileRecordRef = v.lookup_path_str("/relatórios/αβγ-数据.bin", false)?
+    assert slice_eq(v.read_file(r2.record_number)?.view_of(), "greek-cjk")
+}
+
+test "writer_roundtrip_4096b_mft_and_upcase_table" {
+    let cfg: NtfsWriterConfig = NtfsWriterConfig.default_ntfs()
+    cfg.bytes_per_sector = 4096u16
+    cfg.sectors_per_cluster = 1u8
+    cfg.file_record_size = 4096u32
+    cfg.index_block_size = 4096u32
+    cfg.include_upcase = true
+    let w: NtfsImageWriter = NtfsImageWriter.new(cfg)?
+    let _ = w.add_file("/big_mft.txt", "4096-byte MFT record test")?
+    let img: Vec<u8> = w.build()?
+
+    let v: NtfsView = NtfsView.parse(img.view_of())?
+    assert v.boot.bytes_per_sector == 4096u16
+    assert v.boot.file_record_size == 4096u32
+    let fref: FileRecordRef = v.lookup_path_str("/big_mft.txt", false)?
+    assert slice_eq(v.read_file(fref.record_number)?.view_of(), "4096-byte MFT record test")
+
+    // Verify $UpCase (record 10) is 128 KiB and maps 'a'..'z' -> 'A'..'Z'.
+    let up: Vec<u8> = v.read_file(MFT_RECORD_UPCASE)?
+    assert up.len() == 131_072u64
+    let ch: u16 = 0x61u16
+    while ch <= 0x7Au16 {
+        let mapped: u16 = load_u16_le(up.view_of(), ch.to_u64() * 2u64)
+        assert mapped == (ch - 0x20u16)
+        ch += 1u16
+    }
+}
+
+test "corrupt_indx_usa_and_vcn_mismatch_rejected" {
+    let cfg: NtfsWriterConfig = NtfsWriterConfig.default_ntfs()
+    cfg.index_block_size = 1024u32
+    let w: NtfsImageWriter = NtfsImageWriter.new(cfg)?
+    let drec: u64 = w.add_dir_with_options("/large", 0u32, true, DEFAULT_NTFS_FILETIME)?
+    let _ = w.add_file("/large/alpha.txt", "a")?
+    let _ = w.add_file("/large/beta.txt", "b")?
+    let img: Vec<u8> = w.build()?
+
+    // Locate the physical byte offset of the first INDX block via $INDEX_ALLOCATION runlist.
+    let v0: NtfsView = NtfsView.parse(img.view_of())?
+    let rec0: MftRecordBuf = v0.read_mft_record(drec)?
+    let dir_idx: DirIndexView = find_dir_index(rec0.as_bytes(), rec0.header)?
+    let .Some(indx_phys) = resolve_runlist_byte_offset(dir_idx.alloc_runs, v0.boot.cluster_size, 0u64)? else {
+        assert false
+        return ()
+    }
+
+    // 1. Corrupt sector 0 tail of INDX block -> UsaMismatch.
+    let bad_usa: Vec<u8> = img.clone()
+    bad_usa[indx_phys + 510u64] = bad_usa[indx_phys + 510u64] ^ 0xFFu8
+    let v1: NtfsView = NtfsView.parse(bad_usa.view_of())?
+    assert (try v1.list_dir(drec)) is .Err(.UsaMismatch { .. })
+
+    // 2. Corrupt INDX header VCN field (at offset 16..24, outside sector tails) -> InvalidIndexVcn.
+    let bad_vcn: Vec<u8> = img.clone()
+    store_u64_le(mut bad_vcn.items.slice_mut(0u64, bad_vcn.len()), indx_phys + 16u64, 99u64)
+    let v2: NtfsView = NtfsView.parse(bad_vcn.view_of())?
+    assert (try v2.list_dir(drec)) is .Err(.InvalidIndexVcn { expected: 0i64, actual: 99i64 })
+}
+
+test "mft_mirror_matches_first_four_records" {
+    let w: NtfsImageWriter = NtfsImageWriter.new(NtfsWriterConfig.default_ntfs())?
+    let _ = w.add_file("/a.txt", "mirror check")?
+    let img: Vec<u8> = w.build()?
+
+    let v: NtfsView = NtfsView.parse(img.view_of())?
+    let mft_off: u64 = v.boot.mft_offset
+    let mirr_off: u64 = v.boot.mft_mirror_lcn * v.boot.cluster_size.to_u64()
+    let four_recs: u64 = 4u64 * v.boot.file_record_size.to_u64()
+    assert slice_eq(
+        img.view_of()[mft_off..mft_off + four_recs],
+        img.view_of()[mirr_off..mirr_off + four_recs],
+    )
+}

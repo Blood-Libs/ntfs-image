@@ -1,0 +1,17 @@
+/// Pure Blood zero-allocation Microsoft NTFS filesystem image codec over `[u8]`:
+/// VBR / BPB Boot Sector (`"NTFS    "` OEM ID + `0x55 0xAA`, signed-byte record sizes),
+/// MFT `"FILE"` records with zero-alloc Update Sequence Array (USA) fixup verification,
+/// `AttributeIter` (resident & non-resident), zero-alloc `DataRunIter` (positive/negative LCN
+/// deltas & sparse runs), typed `$STANDARD_INFORMATION`, `$FILE_NAME` (zero-alloc UTF-16LE ->
+/// UTF-8), `$VOLUME_NAME`, `$VOLUME_INFORMATION`, `$ATTRIBUTE_LIST`, `$INDEX_ROOT` +
+/// `$INDEX_ALLOCATION` (`"INDX"`) B-tree directory traversal and `lookup_path`, pure-Blood
+/// LZNT1 NTFS decompressor with anti-zip-bomb `NtfsLimits`, and a canonical in-memory
+/// `NtfsImageWriter` producing `ntfs 0.4.0`-compatible images.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ntfs_image"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

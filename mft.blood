@@ -1,0 +1,307 @@
+/// NTFS Master File Table (`"FILE"`) Record headers, `FileRecordRef` (48-bit record number +
+/// 16-bit sequence number), and zero-allocation Update Sequence Array (USA) fixup verification
+/// and encoding.
+namespace ntfs_image
+
+/// Fixed NTFS Update Sequence Array (USA) sector stride (always 512 bytes in NTFS).
+pub const USA_SECTOR_SIZE: u64 = 512u64
+
+/// Maximum record size supported in zero-allocation stack buffers (`4096` bytes).
+pub const MAX_RECORD_SIZE: u64 = 4096u64
+
+/// Minimum MFT `"FILE"` record header size (NTFS 1.x / 3.0 = 42 bytes; NTFS 3.1+ = 48 bytes).
+pub const MFT_HEADER_MIN_SIZE: u64 = 42u64
+/// Standard NTFS 3.1 MFT `"FILE"` header size including the 32-bit `mft_record_number` field.
+pub const MFT_HEADER_NTFS31_SIZE: u64 = 48u64
+
+/// Well-known NTFS MFT File Record Numbers (`0..=11`).
+pub const MFT_RECORD_MFT: u64 = 0u64
+pub const MFT_RECORD_MFT_MIRR: u64 = 1u64
+pub const MFT_RECORD_LOG_FILE: u64 = 2u64
+pub const MFT_RECORD_VOLUME: u64 = 3u64
+pub const MFT_RECORD_ATTR_DEF: u64 = 4u64
+pub const MFT_RECORD_ROOT_DIR: u64 = 5u64
+pub const MFT_RECORD_BITMAP: u64 = 6u64
+pub const MFT_RECORD_BOOT: u64 = 7u64
+pub const MFT_RECORD_BAD_CLUS: u64 = 8u64
+pub const MFT_RECORD_SECURE: u64 = 9u64
+pub const MFT_RECORD_UPCASE: u64 = 10u64
+pub const MFT_RECORD_EXTEND: u64 = 11u64
+
+/// MFT record flag: record is currently allocated / in use.
+pub const MFT_FLAG_IN_USE: u16 = 0x0001u16
+/// MFT record flag: record represents a directory.
+pub const MFT_FLAG_IS_DIRECTORY: u16 = 0x0002u16
+
+// ---------------------------------------------------------------------------
+// FileRecordRef (48-bit MFT record number + 16-bit sequence number)
+// ---------------------------------------------------------------------------
+
+/// 64-bit NTFS File Reference combining a 48-bit MFT record number and a 16-bit sequence number.
+@derive(Copy, Eq, Show)
+pub struct FileRecordRef {
+    /// 48-bit MFT file record number (`0..2^48`).
+    pub record_number: u64
+    /// 16-bit reuse sequence number.
+    pub sequence_number: u16
+}
+
+/// Decode a `FileRecordRef` from a 64-bit little-endian integer.
+@inline(always)
+pub fn FileRecordRef.from_u64(raw: u64) -> FileRecordRef {
+    FileRecordRef {
+        record_number: raw & 0x0000_FFFF_FFFF_FFFFu64,
+        sequence_number: ((raw >> 48u64) & 0xFFFFu64).to_u16(),
+    }
+}
+
+/// Decode a `FileRecordRef` from `bytes[off..off + 8]`.
+@inline(always)
+pub fn FileRecordRef.parse(bytes: [u8], off: u64) -> FileRecordRef {
+    FileRecordRef.from_u64(load_u64_le(bytes, off))
+}
+
+/// Encode this `FileRecordRef` as a 64-bit little-endian integer.
+@inline(always)
+pub fn FileRecordRef.to_u64(r: FileRecordRef) -> u64 {
+    (r.record_number & 0x0000_FFFF_FFFF_FFFFu64) | (r.sequence_number.to_u64() << 48u64)
+}
+
+// ---------------------------------------------------------------------------
+// Update Sequence Array (USA) Fixup Verification & Application (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Verify and apply NTFS Update Sequence Array (USA) fixups in-place on `buf[0..record_len]`.
+///
+/// Works identically for both `"FILE"` MFT records and `"INDX"` index allocation records:
+/// - Reads `usa_offset` (`u16` at `0x04`) and `usa_count` (`u16` at `0x06`).
+/// - Requires `usa_count >= 1` (`array_count = usa_count - 1`).
+/// - Checks that `usa_offset + usa_count * 2 <= record_len` and `array_count * 512 <= record_len`.
+/// - For each 512-byte sector `k in 0..array_count`, verifies that the last 2 bytes of the sector
+///   equal the 16-bit Update Sequence Number (USN) at `usa_offset`, then restores the saved
+///   original 2 bytes from `usa_offset + 2 + k * 2`.
+pub fn apply_usa_fixups(mut buf: [u8], record_len: u64) -> () fails { NtfsError } {
+    if record_len < 16u64 || buf.len() < record_len {
+        fail .Truncated { needed: record_len, available: buf.len() }
+    }
+    let usa_offset: u16 = load_u16_le(buf, 4u64)
+    let usa_count: u16 = load_u16_le(buf, 6u64)
+    if usa_count < 1u16 {
+        fail .InvalidUsaBounds { usa_offset, usa_count, record_size: record_len }
+    }
+    let array_count: u16 = usa_count - 1u16
+    let usa_start: u64 = usa_offset.to_u64()
+    let usa_bytes: u64 = usa_count.to_u64() * 2u64
+    let usa_end: u64 = checked_add_u64(usa_start, usa_bytes)?
+    let sectors_end: u64 = array_count.to_u64() * USA_SECTOR_SIZE
+
+    if usa_end > record_len || sectors_end > record_len {
+        fail .InvalidUsaBounds { usa_offset, usa_count, record_size: record_len }
+    }
+
+    let usn_lo: u8 = buf[usa_start]
+    let usn_hi: u8 = buf[usa_start + 1u64]
+    let expected_usn: u16 = usn_lo.to_u16() | (usn_hi.to_u16() << 8u16)
+
+    let k: u16 = 0u16
+    while k < array_count {
+        let sector_tail: u64 = (k.to_u64() * USA_SECTOR_SIZE) + (USA_SECTOR_SIZE - 2u64)
+        let actual_lo: u8 = buf[sector_tail]
+        let actual_hi: u8 = buf[sector_tail + 1u64]
+        if actual_lo != usn_lo || actual_hi != usn_hi {
+            let actual_tail: u16 = actual_lo.to_u16() | (actual_hi.to_u16() << 8u16)
+            fail .UsaMismatch { sector: k, expected_usn, actual_tail }
+        }
+        let arr_off: u64 = usa_start + 2u64 + (k.to_u64() * 2u64)
+        buf[sector_tail] = buf[arr_off]
+        buf[sector_tail + 1u64] = buf[arr_off + 1u64]
+        k += 1u16
+    }
+}
+
+/// Apply NTFS Update Sequence Array (USA) fixup encoding in-place on `buf[0..record_len]`
+/// (inverse of `apply_usa_fixups`, used by `NtfsImageWriter`).
+///
+/// Writes `usa_offset` and `usa_count = 1 + (record_len / 512)` into the record header at
+/// offsets `4..8`, writes `usn` at `usa_offset`, saves every 512B sector's last 2 bytes into
+/// the USA array, and replaces each sector's last 2 bytes with `usn`.
+pub fn encode_usa_fixups(
+    mut buf: [u8],
+    record_len: u64,
+    usa_offset: u16,
+    usn: u16,
+) -> u16 fails { NtfsError } {
+    if record_len < USA_SECTOR_SIZE || (record_len % USA_SECTOR_SIZE) != 0u64 || buf.len() < record_len {
+        fail .InvalidWriterInput
+    }
+    let sectors: u64 = record_len / USA_SECTOR_SIZE
+    let usa_count: u16 = (sectors + 1u64).to_u16()
+    let usa_start: u64 = usa_offset.to_u64()
+    let usa_end: u64 = checked_add_u64(usa_start, usa_count.to_u64() * 2u64)?
+    if usa_end > record_len {
+        fail .InvalidUsaBounds { usa_offset, usa_count, record_size: record_len }
+    }
+
+    store_u16_le(mut buf, 4u64, usa_offset)
+    store_u16_le(mut buf, 6u64, usa_count)
+    store_u16_le(mut buf, usa_start, usn)
+
+    let usn_lo: u8 = (usn & 0xFFu16).to_u8()
+    let usn_hi: u8 = ((usn >> 8u16) & 0xFFu16).to_u8()
+
+    let k: u64 = 0u64
+    while k < sectors {
+        let sector_tail: u64 = (k * USA_SECTOR_SIZE) + (USA_SECTOR_SIZE - 2u64)
+        let arr_off: u64 = usa_start + 2u64 + (k * 2u64)
+        buf[arr_off] = buf[sector_tail]
+        buf[arr_off + 1u64] = buf[sector_tail + 1u64]
+        buf[sector_tail] = usn_lo
+        buf[sector_tail + 1u64] = usn_hi
+        k += 1u64
+    }
+    usa_count
+}
+
+// ---------------------------------------------------------------------------
+// MFT "FILE" Record Header & Stack Buffer Container
+// ---------------------------------------------------------------------------
+
+/// Parsed NTFS MFT `"FILE"` record header (42B NTFS 1.x/3.0 or 48B NTFS 3.1).
+@derive(Copy, Eq, Show)
+pub struct MftRecordHeader {
+    /// MFT record number supplied by the caller/lookup.
+    pub record_number: u64
+    /// Byte offset to the Update Sequence Array (USA).
+    pub usa_offset: u16
+    /// Number of 16-bit entries in the USA (1 USN + `record_size / 512` sector tails).
+    pub usa_count: u16
+    /// `$LogFile` Sequence Number (LSN).
+    pub lsn: u64
+    /// Reuse sequence number of this MFT record.
+    pub sequence_number: u16
+    /// Hard link count.
+    pub hard_link_count: u16
+    /// Byte offset of the first NTFS attribute inside this record.
+    pub first_attr_offset: u16
+    /// Record flags (`MFT_FLAG_IN_USE = 0x01`, `MFT_FLAG_IS_DIRECTORY = 0x02`).
+    pub flags: u16
+    /// Real (used) size of the MFT record in bytes.
+    pub used_size: u32
+    /// Allocated size of the MFT record in bytes (`<= file_record_size`).
+    pub allocated_size: u32
+    /// Base file record reference (0 for primary records; non-zero for extension records).
+    pub base_file_record: FileRecordRef
+    /// Next attribute ID to assign.
+    pub next_attr_id: u16
+    /// NTFS 3.1+ embedded 32-bit MFT record number (`offset 0x2C`, 0 if `first_attr_offset < 48`).
+    pub record_number_field: u32
+}
+
+/// Returns `true` if the MFT record is marked `IN_USE` (`0x0001`).
+@inline(always)
+pub fn MftRecordHeader.is_in_use(h: MftRecordHeader) -> bool {
+    (h.flags & MFT_FLAG_IN_USE) != 0u16
+}
+
+/// Returns `true` if the MFT record is marked `IS_DIRECTORY` (`0x0002`).
+@inline(always)
+pub fn MftRecordHeader.is_directory(h: MftRecordHeader) -> bool {
+    (h.flags & MFT_FLAG_IS_DIRECTORY) != 0u16
+}
+
+/// Copy `raw_record` into `dst[0..record_len]`, validate the `"FILE"` magic, apply USA fixups
+/// in-place on `dst`, validate sizes, and return the parsed `MftRecordHeader` (0 heap allocs).
+pub fn parse_mft_record_into(
+    raw_record: [u8],
+    record_number: u64,
+    mut dst: [u8],
+) -> MftRecordHeader fails { NtfsError } {
+    let record_len: u64 = raw_record.len()
+    if record_len < MFT_HEADER_MIN_SIZE || record_len > MAX_RECORD_SIZE {
+        fail .Truncated { needed: MFT_HEADER_MIN_SIZE, available: record_len }
+    }
+    if dst.len() < record_len {
+        fail .BufferTooSmall { needed: record_len, available: dst.len() }
+    }
+
+    // Validate "FILE" signature (46 49 4C 45).
+    if raw_record[0u64] != 0x46u8
+        || raw_record[1u64] != 0x49u8
+        || raw_record[2u64] != 0x4Cu8
+        || raw_record[3u64] != 0x45u8
+    {
+        fail .InvalidRecordMagic { expected_file: true }
+    }
+
+    copy_bytes_into(mut dst, 0u64, raw_record, 0u64, record_len)
+    apply_usa_fixups(mut dst, record_len)?
+
+    let usa_offset: u16 = load_u16_le(dst, 4u64)
+    let usa_count: u16 = load_u16_le(dst, 6u64)
+    let lsn: u64 = load_u64_le(dst, 8u64)
+    let sequence_number: u16 = load_u16_le(dst, 16u64)
+    let hard_link_count: u16 = load_u16_le(dst, 18u64)
+    let first_attr_offset: u16 = load_u16_le(dst, 20u64)
+    let flags: u16 = load_u16_le(dst, 22u64)
+    let used_size: u32 = load_u32_le(dst, 24u64)
+    let allocated_size: u32 = load_u32_le(dst, 28u64)
+    let base_file_record: FileRecordRef = FileRecordRef.parse(dst, 32u64)
+    let next_attr_id: u16 = load_u16_le(dst, 40u64)
+    let record_number_field: u32 = if first_attr_offset >= 48u16 && record_len >= 48u64 {
+        load_u32_le(dst, 44u64)
+    } else {
+        0u32
+    }
+
+    if allocated_size.to_u64() > record_len || used_size > allocated_size {
+        fail .InvalidRecordSizes {
+            used: used_size,
+            allocated: allocated_size,
+            record_size: record_len.to_u32(),
+        }
+    }
+    if first_attr_offset.to_u64() < MFT_HEADER_MIN_SIZE || first_attr_offset.to_u32() > used_size {
+        fail .InvalidFirstAttrOffset { offset: first_attr_offset }
+    }
+
+    MftRecordHeader {
+        record_number,
+        usa_offset,
+        usa_count,
+        lsn,
+        sequence_number,
+        hard_link_count,
+        first_attr_offset,
+        flags,
+        used_size,
+        allocated_size,
+        base_file_record,
+        next_attr_id,
+        record_number_field,
+    }
+}
+
+/// Self-contained stack-allocated MFT record (fixed `[u8; 4096]` buffer with USA fixups applied).
+@derive(Copy)
+pub struct MftRecordBuf {
+    pub header: MftRecordHeader
+    pub len: u32
+    pub data: [u8; 4096]
+}
+
+/// Parse a raw MFT record into a self-contained stack-allocated `MftRecordBuf` (0 heap allocs).
+pub fn MftRecordBuf.parse(raw_record: [u8], record_number: u64) -> MftRecordBuf fails { NtfsError } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let header: MftRecordHeader = parse_mft_record_into(raw_record, record_number, mut buf)?
+    MftRecordBuf {
+        header,
+        len: raw_record.len().to_u32(),
+        data: buf,
+    }
+}
+
+/// Borrow the fixed-up record bytes `[0..len]` from `MftRecordBuf`.
+@inline(always)
+pub fn MftRecordBuf.as_bytes(r: MftRecordBuf) -> [u8] from { r } {
+    r.data[0u64..r.len.to_u64()]
+}
