@@ -1,0 +1,29 @@
+# ntfs-image (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Microsoft NTFS filesystem image codec: VBR/BPB, MFT FILE & INDX B-tree with USA fixups, multi-run/sparse data runs, pure LZNT1 & NtfsImageWriter
+
+- Version: v0.1.0
+- Package name: ntfs_image
+- Install: `blood pkg add github:Blood-Libs/ntfs-image@v0.1.0 --name ntfs_image`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/ntfs-image
+- Docs: https://blood-libs.github.io/ntfs-image/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.128 ms vs Rust 0.140 ms (1.09x Rust/Blood)
+- WASM32: Blood 0.135 ms vs Rust 0.164 ms
+- Native ELF: Blood 161.3 KiB vs Rust 379.1 KiB (-57%)
+- Peak RSS: Blood 1824 KiB vs Rust 2176 KiB (-16%)
+
+## Modules (8 source files, 6289 LOC, 41 pub fn)
+- `attr.blood` (699 LOC, 3 pub fn, 53 pub types)
+- `boot.blood` (212 LOC, 2 pub fn, 8 pub types)
+- `dataruns.blood` (265 LOC, 2 pub fn, 2 pub types)
+- `error.blood` (564 LOC, 21 pub fn, 2 pub types)
+- `index.blood` (1346 LOC, 6 pub fn, 16 pub types)
+- `lznt1.blood` (353 LOC, 4 pub fn, 4 pub types)
+- `mft.blood` (307 LOC, 3 pub fn, 21 pub types)
+- `writer.blood` (1459 LOC, 0 pub fn, 5 pub types)
